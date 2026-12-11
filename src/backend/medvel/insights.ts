@@ -1,0 +1,484 @@
+/**
+ * Medvel management figures, alerts and settings mapped onto the app's
+ * contract. Routes (apps/api/src/modules/managementFacts, managementAlerts,
+ * managementBranches):
+ *   GET /management/insights/home | metrics/:metric | beds | open-dues | filters
+ *   GET /management/branches
+ *   GET /management/alerts, PATCH /management/alerts/:id/read
+ *   GET|PUT /management/alerts/preferences, GET|POST /management/alerts/rules, PATCH|DELETE /management/alerts/rules/:id
+ *   GET /management/insights/targets | bills
+ * Money arrives in paise and leaves here in rupees.
+ */
+import type {
+  AlertRule,
+  AlertRuleKind,
+  AlertRules,
+  AppAlert,
+  BillsBehind,
+  BuiltInAlert,
+  Targets,
+  BedsNow,
+  BranchAccess,
+  CollectionSources,
+  DefaultRange,
+  Figure,
+  FigureKey,
+  FigureUnit,
+  FilterOptions,
+  HomeFigures,
+  OpenDue,
+  UserPreferences,
+} from '../types';
+
+const FIGURES: readonly FigureKey[] = [
+  'billed',
+  'collected',
+  'outstanding',
+  'opd',
+  'registrations',
+  'admissions',
+  'discharges',
+  'er',
+  'surgeries',
+  'appointments',
+  'walkins',
+  'inpatients',
+  'occupancy',
+  'conversion',
+  'averageStay',
+];
+const isFigure = (v: unknown): v is FigureKey => typeof v === 'string' && (FIGURES as readonly string[]).includes(v);
+
+export interface MedvelSourcesDto {
+  period: number;
+  earlier_1_7: number;
+  earlier_8_30: number;
+  earlier_over_30: number;
+  advance_received: number;
+  refund_paid: number;
+}
+
+export interface MedvelMetricResultDto {
+  metric: string;
+  unit: 'paise' | 'count' | 'percent' | 'days';
+  kind: Figure['kind'];
+  from: string;
+  to: string;
+  periodTo: string;
+  compareFrom: string | null;
+  compareTo: string | null;
+  upTo: { slot: number; time: string } | null;
+  refreshedAt: string | null;
+  total: number | null;
+  compareTotal: number | null;
+  unavailable: string | null;
+  granularity: Figure['granularity'];
+  series: { key: string; value: number | null }[];
+  compareSeries: { key: string; value: number | null }[];
+  breakdown: { key: string; value: number | null; compareValue: number | null }[];
+  groups: { key: string; label: string; departmentId: string | null; departmentName: string | null; value: number | null; compareValue: number | null }[] | null;
+  sources: MedvelSourcesDto | null;
+  compareSources: MedvelSourcesDto | null;
+}
+
+export interface MedvelHomeDto {
+  date: string;
+  compareDate: string | null;
+  upTo: { slot: number; time: string } | null;
+  refreshedAt: string | null;
+  tiles: {
+    metric: string;
+    unit: MedvelMetricResultDto['unit'];
+    value: number | null;
+    compareValue: number | null;
+    unavailable: string | null;
+    breakdown?: { key: string; value: number | null }[];
+    sources?: MedvelSourcesDto | null;
+  }[];
+}
+
+export interface MedvelBedsDto {
+  date: string | null;
+  refreshedAt: string | null;
+  unavailable: string | null;
+  totals: BedsNow['totals'];
+  wards: BedsNow['wards'];
+}
+
+export interface MedvelOpenDueDto {
+  invoiceId: string;
+  billNumber: string;
+  uhid: string;
+  payerCategory: string;
+  payer: string;
+  billDate: string;
+  ageDays: number;
+  outstandingPaise: number;
+  billOutstandingPaise: number;
+}
+
+export interface MedvelAlertDto {
+  id: string;
+  type: string;
+  title: string;
+  lockScreenText: string;
+  amountPaise: number | null;
+  details: Record<string, unknown> | null;
+  businessDate: string;
+  readAt: string | null;
+  createdAt: string;
+  urgent?: boolean;
+  notifyAfter?: string | null;
+}
+
+export interface MedvelPreferencesDto {
+  defaultBranchId: string | null;
+  defaultDateRange: string;
+  dailySummaryEnabled: boolean;
+  dailySummaryTime: string;
+  occupancyAbovePercent: number | null;
+  largeTransactionAbovePaise: number | null;
+  discountAbovePaise?: number | null;
+  refundAbovePaise?: number | null;
+  cancellationAbovePaise?: number | null;
+  collectionsBelowDailyTargetPercent: number | null;
+  targetReachedEnabled?: boolean;
+  urgentAlerts?: string[];
+  showAmountsOnLockScreen: boolean;
+  quietHoursStart: string | null;
+  quietHoursEnd: string | null;
+  quietHoursAllowUrgent?: boolean;
+}
+
+export interface MedvelAlertRuleDto {
+  id: string;
+  kind: string;
+  ward: string | null;
+  threshold: number;
+  enabled: boolean;
+  urgent: boolean;
+}
+
+export interface MedvelTargetsDto {
+  date: string;
+  available: boolean;
+  reason?: string;
+  scopeLabel?: string;
+  upTo?: { slot: number; time: string } | null;
+  rows: { key: string; figure: 'billed' | 'collected'; period: 'day' | 'month'; actualPaise: number; targetPaise: number; expectedShare: number | null }[];
+}
+
+export interface MedvelBillsDto {
+  metric: 'billed' | 'collected';
+  from: string;
+  to: string;
+  upTo: { slot: number; time: string } | null;
+  totalPaise: number;
+  billsPaise: number;
+  otherPaise: number;
+  count: number;
+  bills: { invoiceId: string; billNumber: string; uhid: string; cancelled: boolean; billDate: string; lastMovement: string; amountPaise: number }[];
+}
+
+const unitOf = (u: MedvelMetricResultDto['unit']): FigureUnit => (u === 'paise' ? 'money' : u);
+/** Paise to rupees for money; other units unchanged. */
+const scaler = (u: MedvelMetricResultDto['unit']) => (v: number | null) => (v == null ? null : u === 'paise' ? v / 100 : v);
+const rupees = (v: number) => v / 100;
+
+function toSources(s: MedvelSourcesDto | null | undefined): CollectionSources | null {
+  if (!s) return null;
+  return {
+    period: rupees(s.period ?? 0),
+    earlier_1_7: rupees(s.earlier_1_7 ?? 0),
+    earlier_8_30: rupees(s.earlier_8_30 ?? 0),
+    earlier_over_30: rupees(s.earlier_over_30 ?? 0),
+    advance_received: rupees(s.advance_received ?? 0),
+    refund_paid: rupees(s.refund_paid ?? 0),
+  };
+}
+
+export function toFigure(d: MedvelMetricResultDto): Figure {
+  if (!isFigure(d.metric)) throw new Error(`Unknown figure ${d.metric}`);
+  const s = scaler(d.unit);
+  return {
+    figure: d.metric,
+    unit: unitOf(d.unit),
+    kind: d.kind,
+    from: d.from,
+    to: d.to,
+    periodTo: d.periodTo,
+    compareFrom: d.compareFrom,
+    compareTo: d.compareTo,
+    upTo: d.upTo?.time ?? null,
+    refreshedAt: d.refreshedAt,
+    total: s(d.total),
+    compareTotal: s(d.compareTotal),
+    unavailable: d.unavailable,
+    granularity: d.granularity,
+    series: d.series.map((p) => ({ key: p.key, value: s(p.value) })),
+    compareSeries: d.compareSeries.map((p) => ({ key: p.key, value: s(p.value) })),
+    breakdown: d.breakdown.map((b) => ({ key: b.key, value: s(b.value), compareValue: s(b.compareValue) })),
+    groups: d.groups ? d.groups.map((g) => ({ ...g, value: s(g.value), compareValue: s(g.compareValue) })) : null,
+    sources: toSources(d.sources),
+    compareSources: toSources(d.compareSources),
+  };
+}
+
+export function toHomeFigures(d: MedvelHomeDto): HomeFigures {
+  return {
+    date: d.date,
+    compareDate: d.compareDate,
+    upTo: d.upTo?.time ?? null,
+    refreshedAt: d.refreshedAt,
+    tiles: d.tiles.filter((t) => isFigure(t.metric)).map((t) => {
+      const s = scaler(t.unit);
+      return {
+        figure: t.metric as FigureKey,
+        unit: unitOf(t.unit),
+        value: s(t.value),
+        compareValue: s(t.compareValue),
+        unavailable: t.unavailable,
+        breakdown: (t.breakdown ?? []).map((b) => ({ key: b.key, value: s(b.value) })),
+        sources: toSources(t.sources),
+      };
+    }),
+  };
+}
+
+export const toBedsNow = (d: MedvelBedsDto): BedsNow => ({ ...d, wards: d.wards ?? [] });
+
+export const toOpenDue = (d: MedvelOpenDueDto): OpenDue => ({
+  id: d.invoiceId,
+  billNumber: d.billNumber,
+  uhid: d.uhid,
+  payerCategory: d.payerCategory,
+  payer: d.payer,
+  billDate: d.billDate,
+  ageDays: d.ageDays,
+  amount: rupees(d.outstandingPaise),
+  billAmount: rupees(d.billOutstandingPaise),
+});
+
+export function toBranchAccess(d: { branches?: { id: string; name: string }[]; canViewAll?: boolean }): BranchAccess {
+  return { branches: (d.branches ?? []).map((b) => ({ id: b.id, name: b.name })), canViewAll: d.canViewAll === true };
+}
+
+export const toFilterOptions = (d: FilterOptions): FilterOptions => ({ departments: d.departments ?? [], doctors: d.doctors ?? [] });
+
+const money = (paise: number) => {
+  const v = paise / 100;
+  if (v >= 1e7) return `₹${(v / 1e7).toFixed(2)} Cr`;
+  if (v >= 1e5) return `₹${(v / 1e5).toFixed(1)} L`;
+  return `₹${Math.round(v).toLocaleString('en-IN')}`;
+};
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
+
+/** Readable title and line for each Medvel alert type, from the alert's own details. */
+export function toAppAlert(d: MedvelAlertDto): AppAlert {
+  const x = d.details ?? {};
+  const bill = str(x.invoiceNumber);
+  const amount = d.amountPaise != null ? money(d.amountPaise) : null;
+  const date = d.businessDate.slice(0, 10);
+  let title = d.title;
+  let body = d.lockScreenText;
+  let figure: FigureKey = 'billed';
+  switch (d.type) {
+    case 'HIGH_BED_OCCUPANCY': {
+      const pct = num(x.occupancyPercent);
+      const limit = num(x.thresholdPercent);
+      if (pct != null) title = `Bed occupancy at ${Math.round(pct)}%`;
+      if (limit != null) body = `Above your ${limit}% limit`;
+      figure = 'occupancy';
+      break;
+    }
+    case 'LARGE_DISCOUNT':
+      title = `Discount of ${amount ?? 'a large amount'}${bill ? ` on ${bill}` : ''}`;
+      body = 'Above your alert limit';
+      break;
+    case 'LARGE_BILL_CANCELLATION':
+      title = `Bill cancelled: ${amount ?? 'a large amount'}${bill ? ` on ${bill}` : ''}`;
+      body = 'Above your alert limit';
+      break;
+    case 'LARGE_REFUND':
+      title = `Refund of ${amount ?? 'a large amount'}`;
+      body = 'Above your alert limit';
+      figure = 'collected';
+      break;
+    case 'COLLECTIONS_BELOW_TARGET': {
+      const got = num(x.collectionsPaise);
+      const daily = num(x.dailyTargetPaise);
+      if (got != null && daily) title = `Collections at ${Math.round((got * 100) / daily)}% of the day's target`;
+      body = got != null && daily ? `${money(got)} of ${money(daily)}` : body;
+      figure = 'collected';
+      break;
+    }
+    case 'TARGET_REACHED': {
+      const got = num(x.actualPaise);
+      const target = num(x.targetPaise);
+      title = x.figure === 'collected' ? "Collections reached today's target" : "Billing reached today's target";
+      if (got != null && target) body = `${money(got)} against ${money(target)}`;
+      figure = x.figure === 'collected' ? 'collected' : 'billed';
+      break;
+    }
+    case 'WARD_OCCUPANCY_HIGH': {
+      const pct = num(x.occupancyPercent);
+      const limit = num(x.thresholdPercent);
+      const ward = str(x.ward) ?? 'A ward';
+      if (pct != null) title = `${ward} at ${Math.round(pct)}% occupancy`;
+      if (limit != null) body = `Above your ${limit}% limit`;
+      figure = 'occupancy';
+      break;
+    }
+    case 'OUTSTANDING_HIGH': {
+      const limit = num(x.thresholdPaise);
+      title = `Outstanding dues at ${amount ?? 'above your limit'}`;
+      if (limit != null) body = `Above your ${money(limit)} limit`;
+      figure = 'outstanding';
+      break;
+    }
+    case 'LARGE_BILL': {
+      const limit = num(x.thresholdPaise);
+      title = `Bill of ${amount ?? 'a large amount'}${bill ? ` (${bill})` : ''}`;
+      body = limit != null ? `Above your ${money(limit)} limit` : 'Above your alert limit';
+      break;
+    }
+    case 'OPD_BELOW_USUAL': {
+      const visits = num(x.visits);
+      const usual = num(x.usual);
+      const at = str(x.upTo);
+      if (visits != null && usual != null) body = `${visits} visits${at ? ` by ${at}` : ''}, usually about ${Math.round(usual)}`;
+      figure = 'opd';
+      break;
+    }
+    case 'ER_BUSY':
+      body = `Your limit is ${num(x.thresholdCount) ?? '—'} an hour`;
+      figure = 'er';
+      break;
+    case 'DAILY_SUMMARY':
+      title = 'Daily summary';
+      body = "Billing, collections, patients and beds for the day";
+      break;
+  }
+  return {
+    id: d.id,
+    type: d.type,
+    kind: d.type === 'DAILY_SUMMARY' ? 'summary' : d.type === 'TARGET_REACHED' || d.type === 'COLLECTIONS_BELOW_TARGET' ? 'target' : 'alert',
+    urgent: d.urgent === true,
+    // Held for quiet hours: let through more than a minute after it was raised.
+    heldUntil: d.notifyAfter && Date.parse(d.notifyAfter) - Date.parse(d.createdAt) > 60_000 ? d.notifyAfter : null,
+    title,
+    body,
+    createdAt: d.createdAt,
+    businessDate: date,
+    read: d.readAt != null,
+    opens: { figure, date },
+  };
+}
+
+const RANGE_IN: Record<string, DefaultRange> = {
+  TODAY: 'today',
+  YESTERDAY: 'yesterday',
+  LAST_7_DAYS: 'last_7_days',
+  LAST_30_DAYS: 'last_30_days',
+  THIS_MONTH: 'this_month',
+};
+
+export function toPreferences(d: MedvelPreferencesDto): UserPreferences {
+  return {
+    defaultBranchId: d.defaultBranchId ?? null,
+    defaultRange: RANGE_IN[d.defaultDateRange] ?? 'today',
+    dailySummaryEnabled: d.dailySummaryEnabled,
+    dailySummaryTime: d.dailySummaryTime,
+    occupancyAbovePercent: d.occupancyAbovePercent,
+    // Older servers have one limit for all three.
+    discountAbove: maybeRupees(d.discountAbovePaise !== undefined ? d.discountAbovePaise : d.largeTransactionAbovePaise),
+    refundAbove: maybeRupees(d.refundAbovePaise !== undefined ? d.refundAbovePaise : d.largeTransactionAbovePaise),
+    cancellationAbove: maybeRupees(d.cancellationAbovePaise !== undefined ? d.cancellationAbovePaise : d.largeTransactionAbovePaise),
+    collectionsBelowTargetPercent: d.collectionsBelowDailyTargetPercent,
+    targetReachedEnabled: d.targetReachedEnabled === true,
+    urgentAlerts: (d.urgentAlerts ?? []).filter((k): k is BuiltInAlert => (BUILT_IN as readonly string[]).includes(k)),
+    showAmountsOnLockScreen: d.showAmountsOnLockScreen,
+    quietHoursStart: d.quietHoursStart,
+    quietHoursEnd: d.quietHoursEnd,
+    quietHoursAllowUrgent: d.quietHoursAllowUrgent !== false,
+  };
+}
+
+/** Only the fields being changed, in Medvel's names and units. */
+export function fromPreferencesPatch(p: Partial<UserPreferences>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (p.defaultBranchId !== undefined) out.defaultBranchId = p.defaultBranchId;
+  if (p.defaultRange !== undefined) out.defaultDateRange = p.defaultRange.toUpperCase();
+  if (p.dailySummaryEnabled !== undefined) out.dailySummaryEnabled = p.dailySummaryEnabled;
+  if (p.dailySummaryTime !== undefined) out.dailySummaryTime = p.dailySummaryTime;
+  if (p.occupancyAbovePercent !== undefined) out.occupancyAbovePercent = p.occupancyAbovePercent;
+  if (p.discountAbove !== undefined) out.discountAbovePaise = toPaise(p.discountAbove);
+  if (p.refundAbove !== undefined) out.refundAbovePaise = toPaise(p.refundAbove);
+  if (p.cancellationAbove !== undefined) out.cancellationAbovePaise = toPaise(p.cancellationAbove);
+  if (p.collectionsBelowTargetPercent !== undefined) out.collectionsBelowDailyTargetPercent = p.collectionsBelowTargetPercent;
+  if (p.targetReachedEnabled !== undefined) out.targetReachedEnabled = p.targetReachedEnabled;
+  if (p.urgentAlerts !== undefined) out.urgentAlerts = p.urgentAlerts;
+  if (p.quietHoursAllowUrgent !== undefined) out.quietHoursAllowUrgent = p.quietHoursAllowUrgent;
+  if (p.showAmountsOnLockScreen !== undefined) out.showAmountsOnLockScreen = p.showAmountsOnLockScreen;
+  if (p.quietHoursStart !== undefined) out.quietHoursStart = p.quietHoursStart;
+  if (p.quietHoursEnd !== undefined) out.quietHoursEnd = p.quietHoursEnd;
+  return out;
+}
+
+const BUILT_IN: readonly BuiltInAlert[] = ['occupancy', 'discount', 'refund', 'cancellation', 'collections', 'target'];
+const maybeRupees = (v: number | null | undefined) => (v == null ? null : rupees(v));
+const toPaise = (v: number | null) => (v == null ? null : Math.round(v * 100));
+
+const RULE_KINDS: Record<string, AlertRuleKind> = {
+  WARD_OCCUPANCY_ABOVE: 'ward_occupancy_above',
+  OUTSTANDING_ABOVE: 'outstanding_above',
+  BILL_ABOVE: 'bill_above',
+  OPD_BELOW_USUAL: 'opd_below_usual',
+  ER_CASES_PER_HOUR_ABOVE: 'er_cases_per_hour_above',
+};
+
+export function toAlertRule(d: MedvelAlertRuleDto): AlertRule | null {
+  const kind = RULE_KINDS[d.kind];
+  if (!kind) return null;
+  return { id: d.id, kind, ward: d.ward ?? null, threshold: d.threshold, enabled: d.enabled, urgent: d.urgent };
+}
+
+export function toAlertRules(d: { rules?: MedvelAlertRuleDto[]; kinds?: string[]; wards?: string[] }): AlertRules {
+  return {
+    rules: (d.rules ?? []).map(toAlertRule).filter((r): r is AlertRule => r !== null),
+    kinds: (d.kinds ?? []).map((k) => RULE_KINDS[k]).filter((k): k is AlertRuleKind => !!k),
+    wards: d.wards ?? [],
+  };
+}
+
+export const ruleKindOut = (k: AlertRuleKind) => k.toUpperCase();
+/** Medvel keeps rule limits as whole numbers: percent, count, or rupees for money. */
+export const ruleThresholdOut = (_k: AlertRuleKind, v: number) => Math.round(v);
+
+export function toTargets(d: MedvelTargetsDto): Targets {
+  return {
+    date: d.date,
+    available: d.available === true,
+    reason: d.available ? null : (d.reason ?? 'No target is set.'),
+    scopeLabel: d.scopeLabel ?? null,
+    upTo: d.upTo?.time ?? null,
+    rows: (d.rows ?? [])
+      .filter((r): r is typeof r & { key: Targets['rows'][number]['key'] } => r.key === 'billed_today' || r.key === 'collected_today' || r.key === 'billed_month')
+      .map((r) => ({ key: r.key, figure: r.figure, period: r.period, actual: rupees(r.actualPaise), target: rupees(r.targetPaise), expectedShare: r.expectedShare })),
+  };
+}
+
+export function toBillsBehind(d: MedvelBillsDto): BillsBehind {
+  return {
+    figure: d.metric,
+    from: d.from,
+    to: d.to,
+    upTo: d.upTo?.time ?? null,
+    total: rupees(d.totalPaise),
+    onBills: rupees(d.billsPaise),
+    other: rupees(d.otherPaise),
+    count: d.count,
+    bills: d.bills.map((b) => ({ id: b.invoiceId, billNumber: b.billNumber, uhid: b.uhid, cancelled: b.cancelled, billDate: b.billDate, amount: rupees(b.amountPaise) })),
+  };
+}

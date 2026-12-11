@@ -1,0 +1,929 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { useLocalSearchParams } from 'expo-router';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { ApiError } from '@/api/client';
+import type { BillsBehind, BillsQuery, CompareMode, Figure, FigureKey, FigureQuery, FilterOptions, GroupValue, OpenDue, PeriodType } from '@/backend/types';
+import { CalendarRange } from '@/components/insights/CalendarRange';
+import { StackBar, TrendChart } from '@/components/insights/charts';
+import { BackButton, BottomSheet, BranchPill, BranchSheet, Card, CardLabel, ChangeChip, Initials, Notice, OptionRow, s as ui } from '@/components/insights/ui';
+import { FIGURES, isFigureKey, keyLabel } from '@/insights/catalogue';
+import { useInsights } from '@/insights/InsightsProvider';
+import { addDays, compareLabel, daysBetween, formatValue, partialNote, periodLabel, periodWords, todayIn } from '@/insights/periods';
+import { formatInr } from '@/lib/format';
+import { useSession } from '@/session/SessionProvider';
+import { colors, palette } from '@/theme';
+
+/**
+ * One detail screen for every figure (prototype design A, "chips and
+ * sheets"): the period is always on screen with ‹ › to step back; department
+ * and doctor are chips that open searchable sheets; tapping a breakdown row
+ * drills in, with breadcrumbs to step back. Every number comes from the
+ * backend's summary tables for exactly the filters shown.
+ */
+
+const PERIODS: { key: PeriodType; label: string }[] = [
+  { key: 'day', label: 'Today' },
+  { key: 'week', label: 'Week' },
+  { key: 'month', label: 'Month' },
+  { key: 'quarter', label: 'Quarter' },
+  { key: 'year', label: 'Year' },
+];
+const OLDEST_OFFSET: Record<PeriodType, number> = { day: -400, week: -160, month: -48, quarter: -16, year: -4 };
+
+type Sheet = 'dept' | 'doc' | 'custom' | 'branch' | 'dues' | 'bills' | null;
+interface Extras {
+  billed?: Figure | null;
+  appointments?: Figure | null;
+  walkins?: Figure | null;
+  admissions?: Figure | null;
+  discharges?: Figure | null;
+  averageStay?: Figure | null;
+  inpatientsDaily?: Figure | null;
+  billedForBeds?: Figure | null;
+  dues?: OpenDue[] | null;
+}
+
+const PERIOD_KEYS: readonly string[] = ['day', 'week', 'month', 'quarter', 'year'];
+
+function startFrom(defaultRange: string | undefined, date: string | undefined, today: string, period?: string): { period: PeriodType | null; offset: number; custom: { from: string; to: string } | null } {
+  if (period && PERIOD_KEYS.includes(period)) return { period: period as PeriodType, offset: 0, custom: null };
+  if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) return { period: 'day', offset: Math.min(0, -daysBetween(date, today)), custom: null };
+  switch (defaultRange) {
+    case 'yesterday':
+      return { period: 'day', offset: -1, custom: null };
+    case 'this_month':
+      return { period: 'month', offset: 0, custom: null };
+    case 'last_7_days':
+      return { period: null, offset: 0, custom: { from: addDays(today, -6), to: today } };
+    case 'last_30_days':
+      return { period: null, offset: 0, custom: { from: addDays(today, -29), to: today } };
+    default:
+      return { period: 'day', offset: 0, custom: null };
+  }
+}
+
+export default function FigureScreen() {
+  const params = useLocalSearchParams<{ key: string; date?: string; period?: string }>();
+  const key: FigureKey = isFigureKey(params.key) ? params.key : 'billed';
+  const info = FIGURES[key];
+  const { backend } = useSession();
+  const ins = useInsights();
+  const { branchId, canSee } = ins;
+  const deviceToday = useMemo(() => todayIn(Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata'), []);
+  const start = useMemo(() => startFrom(ins.prefs?.defaultRange, params.date, deviceToday, params.period), []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const [period, setPeriod] = useState<PeriodType | null>(start.period);
+  const [offset, setOffset] = useState(start.offset);
+  const [custom, setCustom] = useState<{ from: string; to: string } | null>(start.custom);
+  const [compare, setCompare] = useState<CompareMode>('previous');
+  const [dept, setDept] = useState<string | null>(null);
+  const [doc, setDoc] = useState<{ id: string; name: string; departmentId: string | null } | null>(null);
+  const [sheet, setSheet] = useState<Sheet>(null);
+  const [duesSort, setDuesSort] = useState<'amount' | 'age'>('amount');
+  const [duesAll, setDuesAll] = useState(false);
+  const [fig, setFig] = useState<Figure | null>(null);
+  const [extras, setExtras] = useState<Extras>({});
+  const [error, setError] = useState<{ message: string; denied: boolean } | null>(null);
+  // The request a screen state needs; loading until that exact request has finished.
+  const [doneKey, setDoneKey] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
+  const [options, setOptions] = useState<FilterOptions | null>(null);
+  const req = useRef(0);
+  const allowed = canSee(key);
+
+  // Department and doctor lists for the sheets (scoped by the backend).
+  useEffect(() => {
+    let active = true;
+    if (!info.department) return;
+    ins.filters(branchId).then(
+      (o) => active && setOptions(o),
+      () => active && setOptions({ departments: [], doctors: [] }),
+    );
+    return () => {
+      active = false;
+    };
+  }, [branchId, info.department, ins]);
+
+  const deptId = info.department ? dept : null;
+  const docId = info.doctor ? (doc?.id ?? null) : null;
+  const deptName = deptId ? (options?.departments.find((d) => d.id === deptId)?.name ?? fig?.groups?.find((g) => g.key === deptId)?.label ?? 'Department') : null;
+
+  const reqKey = JSON.stringify([key, branchId, period, offset, custom, compare, deptId, docId, duesSort, reload]);
+  const loading = allowed && doneKey !== reqKey;
+
+  useEffect(() => {
+    if (!allowed) return;
+    const id = ++req.current;
+    const myKey = reqKey;
+    const scope = { branchId, departmentId: deptId, doctorId: docId };
+    const when = custom ? { from: custom.from, to: custom.to } : { period: period ?? 'day', offset };
+    const groupBy: FigureQuery['groupBy'] = info.department && !deptId ? 'department' : info.doctor && deptId && !docId ? 'doctor' : undefined;
+    const q = (figure: FigureKey, extra: Partial<FigureQuery> = {}): FigureQuery => ({ figure, compare, ...scope, ...when, ...extra });
+    const opt = <T,>(p: Promise<T>) => p.catch(() => null);
+    (async () => {
+      try {
+        const extraJobs: Promise<Partial<Extras>>[] = [];
+        if (key === 'collected' && canSee('billed')) extraJobs.push(opt(backend.getFigure(q('billed'))).then((billed) => ({ billed })));
+        if (key === 'opd') {
+          extraJobs.push(
+            Promise.all([opt(backend.getFigure(q('appointments'))), opt(backend.getFigure(q('walkins')))]).then(([appointments, walkins]) => ({ appointments, walkins })),
+          );
+        }
+        if (key === 'inpatients' || key === 'occupancy') {
+          extraJobs.push(
+            Promise.all([
+              opt(backend.getFigure(q('admissions'))),
+              opt(backend.getFigure(q('discharges'))),
+              opt(backend.getFigure(q('averageStay'))),
+              // Daily readings, so occupied bed-days are exact for any period.
+              opt(backend.getFigure(q('inpatients', { granularity: 'day', compare: 'previous' }))),
+              canSee('billed') ? opt(backend.getFigure(q('billed'))) : Promise.resolve(null),
+            ]).then(([admissions, discharges, averageStay, inpatientsDaily, billedForBeds]) => ({ admissions, discharges, averageStay, inpatientsDaily, billedForBeds })),
+          );
+        }
+        if (key === 'outstanding') extraJobs.push(opt(backend.getOpenDues({ ...scope, sort: duesSort, limit: 20 })).then((dues) => ({ dues })));
+        const [main, ...more] = await Promise.all([backend.getFigure(q(key, groupBy ? { groupBy } : {})), ...extraJobs]);
+        if (id !== req.current) return;
+        // An alert for a day the phone counts differently: show exactly that day.
+        if (params.date && !custom && period === 'day' && main.from !== params.date && offset === start.offset) {
+          setCustom({ from: params.date, to: params.date });
+          setPeriod(null);
+          return;
+        }
+        setFig(main);
+        setExtras(Object.assign({}, ...more));
+        setError(null);
+      } catch (e) {
+        if (id !== req.current) return;
+        setError({ message: e instanceof Error ? e.message : 'Could not load the figure.', denied: e instanceof ApiError && e.kind === 'forbidden' });
+        if (e instanceof ApiError && e.kind === 'forbidden') setFig(null);
+      } finally {
+        if (id === req.current) setDoneKey(myKey);
+      }
+    })();
+  }, [key, branchId, period, offset, custom, compare, deptId, docId, duesSort, reload, allowed]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const choosePeriod = (p: PeriodType) => {
+    setCustom(null);
+    setPeriod(p);
+    setOffset(0);
+  };
+  const today = fig && fig.to >= fig.from && !custom && period && offset === 0 ? fig.to : deviceToday;
+  const label = fig ? periodLabel(custom ? null : period, offset, fig.from, fig.periodTo) : custom ? `${custom.from} – ${custom.to}` : '';
+  const canPrev = !custom && period !== null && offset > OLDEST_OFFSET[period];
+  const words = periodWords(custom ? null : period, offset);
+  const showDeptRows = !!fig?.groups && !deptId;
+
+  return (
+    <SafeAreaView style={st.screen} edges={['top']}>
+      <View style={st.head}>
+        <View style={st.row}>
+          <BackButton />
+          <Text style={st.title} numberOfLines={1} accessibilityRole="header">
+            {info.title}
+          </Text>
+          <BranchPill compact onPress={() => setSheet('branch')} />
+        </View>
+        {allowed ? (
+          <>
+            <View style={st.seg} accessibilityRole="tablist">
+              {PERIODS.map((p) => {
+                const on = !custom && period === p.key;
+                return (
+                  <Pressable key={p.key} onPress={() => choosePeriod(p.key)} accessibilityRole="tab" accessibilityState={{ selected: on }} style={[st.segBtn, on && st.segOn]}>
+                    <Text style={[st.segText, on && st.segTextOn]}>{p.label}</Text>
+                  </Pressable>
+                );
+              })}
+              <Pressable onPress={() => setSheet('custom')} accessibilityRole="button" accessibilityLabel="Custom dates" accessibilityState={{ selected: !!custom }} style={[st.segIcon, custom && st.segOn]}>
+                <Ionicons name="calendar-outline" size={16} color={custom ? colors.brandDark : palette.ink300} />
+              </Pressable>
+            </View>
+            <View style={st.stepper}>
+              <Pressable onPress={() => setOffset((o) => o - 1)} disabled={!canPrev} accessibilityRole="button" accessibilityLabel={`Previous ${period ?? 'period'}`} style={[st.stepBtn, !canPrev && { opacity: 0.3 }]}>
+                <Ionicons name="chevron-back" size={20} color="#fff" />
+              </Pressable>
+              <Text style={st.stepLabel} accessibilityLiveRegion="polite">
+                {label}
+              </Text>
+              <Pressable onPress={() => setOffset((o) => Math.min(0, o + 1))} disabled={!!custom || offset >= 0} accessibilityRole="button" accessibilityLabel={`Next ${period ?? 'period'}`} style={[st.stepBtn, (!!custom || offset >= 0) && { opacity: 0.3 }]}>
+                <Ionicons name="chevron-forward" size={20} color="#fff" />
+              </Pressable>
+            </View>
+            {info.department || info.doctor ? (
+              <View style={st.chips}>
+                {info.department ? <Chip on={!!deptId} label={deptName ?? 'All departments'} onPress={() => setSheet('dept')} /> : null}
+                {info.doctor ? <Chip on={!!docId} label={doc?.name ?? `All ${info.doctorLabel.toLowerCase()}s`} onPress={() => setSheet('doc')} /> : null}
+                {deptId || docId ? (
+                  <Pressable
+                    onPress={() => {
+                      setDept(null);
+                      setDoc(null);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear filters"
+                    style={st.chip}>
+                    <Text style={st.chipText}>Clear</Text>
+                    <Ionicons name="close" size={13} color="#fff" />
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+          </>
+        ) : null}
+      </View>
+
+      <ScrollView
+        testID="figure-scroll"
+        style={{ backgroundColor: colors.bg }}
+        contentContainerStyle={st.body}
+        refreshControl={<RefreshControl refreshing={loading && !!fig} onRefresh={() => setReload((n) => n + 1)} tintColor={colors.brand} />}>
+        {!allowed ? (
+          <Notice icon="lock-closed-outline" text="Revenue, collections and dues aren't part of your access. A super admin can change this." />
+        ) : (
+          <>
+            {deptId || docId ? (
+              <View style={st.crumbs}>
+                <Pressable
+                  onPress={() => {
+                    setDept(null);
+                    setDoc(null);
+                  }}
+                  accessibilityRole="button">
+                  <Text style={st.crumbLink}>All departments</Text>
+                </Pressable>
+                <Ionicons name="chevron-forward" size={12} color={palette.ink400} />
+                {docId ? (
+                  <>
+                    {deptId ? (
+                      <Pressable onPress={() => setDoc(null)} accessibilityRole="button">
+                        <Text style={st.crumbLink}>{deptName}</Text>
+                      </Pressable>
+                    ) : null}
+                    {deptId ? <Ionicons name="chevron-forward" size={12} color={palette.ink400} /> : null}
+                    <Text style={st.crumbCur}>{doc?.name}</Text>
+                  </>
+                ) : (
+                  <Text style={st.crumbCur}>{deptName}</Text>
+                )}
+              </View>
+            ) : null}
+
+            {error && !fig ? (
+              <Notice icon={error.denied ? 'lock-closed-outline' : 'alert-circle-outline'} tone={error.denied ? 'muted' : 'danger'} text={error.message} onRetry={error.denied ? undefined : () => setReload((n) => n + 1)} />
+            ) : null}
+            {error && fig ? <Notice icon="cloud-offline-outline" tone="warn" text={`${error.message} Showing the last figures loaded.`} onRetry={() => setReload((n) => n + 1)} /> : null}
+            {!fig && !error ? <Notice icon="hourglass-outline" text="Loading…" /> : null}
+
+            {fig ? (
+              fig.unavailable ? (
+                <Notice icon="information-circle-outline" text={fig.unavailable} />
+              ) : (
+                <>
+                  <Card style={{ opacity: loading ? 0.6 : 1 }}>
+                    <CardLabel>{info.totalLabel}</CardLabel>
+                    <Text style={st.total} accessibilityLabel={`${info.title}: ${formatValue(fig.unit, fig.total)}`}>
+                      {formatValue(fig.unit, fig.total)}
+                    </Text>
+                    <View style={st.cmpRow}>
+                      <ChangeChip unit={fig.unit} cur={fig.total} prev={fig.compareTotal} upIsGood={info.upIsGood} variant="plain" suffix={compareLabel(compare, custom ? null : period, offset, fig.from, !!fig.upTo)} />
+                      <View style={st.cmp} accessibilityRole="radiogroup" accessibilityLabel="Compare with">
+                        {(['previous', 'last_year'] as const).map((c) => (
+                          <Pressable key={c} onPress={() => setCompare(c)} accessibilityRole="radio" accessibilityState={{ checked: compare === c }} style={[st.cmpBtn, compare === c && st.cmpOn]}>
+                            <Text style={[st.cmpText, compare === c && { color: colors.text }]}>{c === 'previous' ? 'Previous' : 'Last year'}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </View>
+                    {fig.compareTotal == null && fig.total != null ? <Text style={st.note}>No figures recorded for the comparison period.</Text> : null}
+                    {fig.upTo ? <Text style={st.note}>{partialNote(custom ? null : period, compare, fig.from, fig.to, fig.upTo)}</Text> : null}
+                  </Card>
+
+                  {key === 'collected' ? <MoneyCard fig={fig} billed={extras.billed ?? null} words={words} onDues={() => setSheet('dues')} /> : null}
+                  {key === 'opd' && extras.appointments ? <AppointmentsCard fig={extras.appointments} walkins={extras.walkins ?? null} opd={fig.total} words={words} /> : null}
+                  {(key === 'inpatients' || key === 'occupancy') && extras.admissions ? <MovementCard extras={extras} words={words} /> : null}
+
+                  {fig.series.length ? (
+                    <Card>
+                      <TrendChart
+                        unit={fig.unit}
+                        granularity={fig.granularity}
+                        period={custom ? null : period}
+                        series={fig.series}
+                        compareSeries={fig.compareSeries}
+                        title={custom ? 'These dates' : period === 'day' ? (offset === 0 ? 'Today' : 'This day') : `This ${period}`}
+                        compareName={compare === 'last_year' ? 'Same period last year' : custom ? 'Days before' : period === 'day' ? 'Day before' : `Previous ${period}`}
+                      />
+                    </Card>
+                  ) : null}
+
+                  {showDeptRows ? (
+                    <Breakdown
+                      title={'By department'}
+                      unit={fig.unit}
+                      rows={fig.groups!}
+                      share={fig.kind === 'flow' || fig.kind === 'end'}
+                      onPick={(g) => g.key && setDept(g.key)}
+                    />
+                  ) : null}
+                  {fig.groups && deptId && !docId ? (
+                    <Breakdown
+                      title={`By ${info.doctorLabel.toLowerCase()}`}
+                      unit={fig.unit}
+                      rows={fig.groups}
+                      share={fig.kind === 'flow' || fig.kind === 'end'}
+                      onPick={(g) => {
+                        const id = g.key.split('|')[0];
+                        if (id) setDoc({ id, name: g.label, departmentId: g.departmentId });
+                      }}
+                    />
+                  ) : null}
+                  {info.breakdownTitle && fig.breakdown.length ? (
+                    <Breakdown
+                      title={info.breakdownTitle}
+                      unit={fig.unit}
+                      rows={fig.breakdown.map((b) => ({ ...b, label: keyLabel(b.key), departmentId: null, departmentName: null }))}
+                      share={fig.kind !== 'occupancy'}
+                    />
+                  ) : null}
+
+                  {key === 'outstanding' ? (
+                    <DuesCard
+                      dues={extras.dues ?? null}
+                      total={fig.total}
+                      sort={duesSort}
+                      onSort={setDuesSort}
+                      all={duesAll}
+                      onAll={() => setDuesAll(true)}
+                    />
+                  ) : null}
+
+                  {(key === 'billed' || key === 'collected') && fig.total != null ? (
+                    <Pressable onPress={() => setSheet('bills')} accessibilityRole="button" style={({ pressed }) => [st.linkCard, pressed && { opacity: 0.7 }]}>
+                      <Text style={st.linkText}>View the bills behind this figure</Text>
+                      <Ionicons name="chevron-forward" size={18} color={colors.brandText} />
+                    </Pressable>
+                  ) : null}
+
+                  <Text style={st.asof}>
+                    {fig.refreshedAt ? `Updated ${timeOf(fig.refreshedAt)} · figures refresh every 15 minutes` : 'Figures refresh every 15 minutes'}
+                  </Text>
+                </>
+              )
+            ) : null}
+          </>
+        )}
+      </ScrollView>
+
+      <BranchSheet visible={sheet === 'branch'} onClose={() => setSheet(null)} />
+      <PickSheet
+        kind="dept"
+        visible={sheet === 'dept'}
+        options={options}
+        dept={deptId}
+        doc={docId}
+        doctorLabel={info.doctorLabel}
+        onClose={() => setSheet(null)}
+        onPickDept={(id) => {
+          setDept(id);
+          if (doc && doc.departmentId !== id) setDoc(null);
+          setSheet(null);
+        }}
+        onPickDoc={() => undefined}
+      />
+      <PickSheet
+        kind="doc"
+        visible={sheet === 'doc'}
+        options={options}
+        dept={deptId}
+        doc={docId}
+        doctorLabel={info.doctorLabel}
+        onClose={() => setSheet(null)}
+        onPickDept={() => undefined}
+        onPickDoc={(d) => {
+          setDoc(d);
+          if (d?.departmentId) setDept(d.departmentId);
+          setSheet(null);
+        }}
+      />
+      <BottomSheet visible={sheet === 'custom'} title="Custom dates" onClose={() => setSheet(null)} action="Cancel">
+        <CalendarRange
+          today={today}
+          initial={custom ?? (fig ? { from: fig.from, to: fig.to } : null)}
+          onApply={(r) => {
+            setCustom(r);
+            setPeriod(null);
+            setOffset(0);
+            setSheet(null);
+          }}
+        />
+      </BottomSheet>
+      {key === 'billed' || key === 'collected' ? (
+        <BillsSheet
+          visible={sheet === 'bills'}
+          onClose={() => setSheet(null)}
+          words={words}
+          query={{ figure: key, branchId, departmentId: deptId, doctorId: docId, ...(custom ? { from: custom.from, to: custom.to } : { period: period ?? 'day', offset }) }}
+        />
+      ) : null}
+      {key === 'collected' && fig?.sources ? (
+        <BottomSheet visible={sheet === 'dues'} title="Earlier dues paid" onClose={() => setSheet(null)}>
+          <View style={{ paddingHorizontal: 10, gap: 10 }}>
+            <Text style={st.total}>{formatInr(fig.sources.earlier_1_7 + fig.sources.earlier_8_30 + fig.sources.earlier_over_30)}</Text>
+            <Text style={st.note}>Money received {words} for bills raised before {words}.</Text>
+            <CardLabel>By age of the bill when paid</CardLabel>
+            <View style={st.ages}>
+              {[
+                ['1–7 days', fig.sources.earlier_1_7],
+                ['8–30 days', fig.sources.earlier_8_30],
+                ['Over 30 days', fig.sources.earlier_over_30],
+              ].map(([l, v]) => (
+                <View key={l as string} style={st.age}>
+                  <Text style={st.ageLabel}>{l}</Text>
+                  <Text style={st.ageValue}>{formatInr(v as number)}</Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        </BottomSheet>
+      ) : null}
+    </SafeAreaView>
+  );
+}
+
+function timeOf(iso: string) {
+  const d = new Date(iso);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function Chip({ on, label, onPress }: { on: boolean; label: string; onPress: () => void }) {
+  return (
+    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`${label}. Change`} style={[st.chip, on && st.chipOn]}>
+      <Text style={[st.chipText, on && { color: colors.brandDark }]} numberOfLines={1}>
+        {label}
+      </Text>
+      <Ionicons name="chevron-down" size={14} color={on ? colors.brandDark : '#fff'} />
+    </Pressable>
+  );
+}
+
+function PickSheet({
+  kind,
+  visible,
+  options,
+  dept,
+  doc,
+  doctorLabel,
+  onClose,
+  onPickDept,
+  onPickDoc,
+}: {
+  kind: 'dept' | 'doc';
+  visible: boolean;
+  options: FilterOptions | null;
+  dept: string | null;
+  doc: string | null;
+  doctorLabel: string;
+  onClose: () => void;
+  onPickDept: (id: string | null) => void;
+  onPickDoc: (d: { id: string; name: string; departmentId: string | null } | null) => void;
+}) {
+  const [q, setQ] = useState('');
+  // Start each opening with an empty search.
+  const [wasVisible, setWasVisible] = useState(visible);
+  if (wasVisible !== visible) {
+    setWasVisible(visible);
+    if (visible) setQ('');
+  }
+  const needle = q.trim().toLowerCase();
+  const deptName = (id: string | null) => options?.departments.find((d) => d.id === id)?.name ?? '';
+  const depts = (options?.departments ?? []).filter((d) => d.name.toLowerCase().includes(needle));
+  const docs = (options?.doctors ?? []).filter((d) => (!dept || d.departmentId === dept) && (d.name.toLowerCase().includes(needle) || deptName(d.departmentId).toLowerCase().includes(needle)));
+  return (
+    <BottomSheet visible={visible} title={kind === 'dept' ? 'Department' : doctorLabel} onClose={onClose}>
+      <View style={st.search}>
+        <Ionicons name="search" size={18} color={palette.ink400} />
+        <TextInput
+          value={q}
+          onChangeText={setQ}
+          placeholder={kind === 'dept' ? 'Search departments' : 'Search by name or department'}
+          placeholderTextColor={palette.ink400}
+          style={st.searchInput}
+          autoCorrect={false}
+          accessibilityLabel="Search"
+        />
+      </View>
+      {options === null ? <Text style={ui.sheetNote}>Loading…</Text> : null}
+      {kind === 'dept' ? (
+        <>
+          {!needle ? <OptionRow title="All departments" selected={!dept} onPress={() => onPickDept(null)} /> : null}
+          {depts.map((d) => (
+            <OptionRow key={d.id} title={d.name} sub={`${options?.doctors.filter((x) => x.departmentId === d.id).length ?? 0} doctors`} selected={dept === d.id} onPress={() => onPickDept(d.id)} />
+          ))}
+          {options && !depts.length ? <Text style={ui.sheetNote}>No department matches.</Text> : null}
+        </>
+      ) : (
+        <>
+          {!needle ? <OptionRow title={`All ${doctorLabel.toLowerCase()}s${dept ? ' in this department' : ''}`} selected={!doc} onPress={() => onPickDoc(null)} /> : null}
+          {docs.map((d) => (
+            <OptionRow key={d.id} title={d.name} sub={deptName(d.departmentId)} selected={doc === d.id} onPress={() => onPickDoc(d)} left={<Initials name={d.name} />} />
+          ))}
+          {options && !docs.length ? <Text style={ui.sheetNote}>No {doctorLabel.toLowerCase()} matches.</Text> : null}
+        </>
+      )}
+    </BottomSheet>
+  );
+}
+
+function Breakdown({ title, unit, rows, share, onPick }: { title: string; unit: Figure['unit']; rows: GroupValue[]; share: boolean; onPick?: (g: GroupValue) => void }) {
+  const list = rows.filter((r) => r.value != null || r.compareValue != null);
+  if (!list.length) return null;
+  const max = Math.max(...list.map((r) => Math.abs(r.value ?? 0)), 1);
+  const sum = list.reduce((a, r) => a + (r.value ?? 0), 0);
+  return (
+    <Card style={{ paddingHorizontal: 8 }}>
+      <View style={{ paddingHorizontal: 8 }}>
+        <CardLabel right={share ? 'Share' : undefined}>{title}</CardLabel>
+      </View>
+      {list.map((r) => {
+        const tappable = !!onPick && !!r.key && !(r.key.startsWith('|'));
+        const inner = (
+          <>
+            <View style={st.brTop}>
+              <Text style={st.brName} numberOfLines={1}>
+                {r.label}
+                {tappable ? '  ›' : ''}
+              </Text>
+              <Text style={st.brVal}>
+                {formatValue(unit, r.value)}
+                {share && sum > 0 ? <Text style={st.brShare}>{`  ${Math.round(((r.value ?? 0) / sum) * 100)}%`}</Text> : null}
+              </Text>
+            </View>
+            <View style={st.bar}>
+              <View style={[st.barFill, { width: `${((Math.abs(r.value ?? 0) / max) * 100).toFixed(1)}%` }]} />
+            </View>
+          </>
+        );
+        return tappable ? (
+          <Pressable key={r.key} onPress={() => onPick!(r)} accessibilityRole="button" accessibilityLabel={`${r.label}: ${formatValue(unit, r.value)}. Filter by ${r.label}`} style={({ pressed }) => [st.brRow, pressed && { backgroundColor: colors.subtle }]}>
+            {inner}
+          </Pressable>
+        ) : (
+          <View key={r.key || r.label} style={st.brRow} accessible accessibilityLabel={`${r.label}: ${formatValue(unit, r.value)}`}>
+            {inner}
+          </View>
+        );
+      })}
+    </Card>
+  );
+}
+
+function MoneyRow({ swatch, label, value, extra, onPress }: { swatch: object; label: string; value: string; extra?: string; onPress?: () => void }) {
+  const inner = (
+    <>
+      <View style={[st.sw, swatch]} />
+      <Text style={[st.mLabel, onPress && { color: colors.info, fontWeight: '600' }]}>{label}</Text>
+      <Text style={st.mVal}>
+        {value}
+        {extra ? <Text style={st.brShare}>{`  ${extra}`}</Text> : null}
+      </Text>
+      {onPress ? <Ionicons name="chevron-forward" size={16} color={palette.ink400} /> : <View style={{ width: 16 }} />}
+    </>
+  );
+  return onPress ? (
+    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`${label}: ${value}. See by age`} style={st.mRow}>
+      {inner}
+    </Pressable>
+  ) : (
+    <View style={st.mRow}>{inner}</View>
+  );
+}
+
+/** Where the money came from (MA-REV-04): this period's bills, earlier dues, advances, less refunds. */
+function MoneyCard({ fig, billed, words, onDues }: { fig: Figure; billed: Figure | null; words: string; onDues: () => void }) {
+  const src = fig.sources;
+  if (!src || fig.total == null) return null;
+  const early = src.earlier_1_7 + src.earlier_8_30 + src.earlier_over_30;
+  const gross = src.period + early + src.advance_received;
+  const pct = (v: number) => (gross > 0 ? `${Math.round((v / gross) * 100)}%` : '');
+  return (
+    <Card>
+      <CardLabel right="Share">Where the money came from</CardLabel>
+      <StackBar
+        parts={[
+          { value: src.period, color: palette.brand700 },
+          { value: early, color: '#60a5fa' },
+          { value: src.advance_received, color: '#f59e0b' },
+        ]}
+      />
+      <MoneyRow swatch={{ backgroundColor: palette.brand700 }} label={`Bills raised ${words}`} value={formatInr(src.period)} extra={pct(src.period)} />
+      <MoneyRow swatch={{ backgroundColor: '#60a5fa' }} label="Earlier dues paid" value={formatInr(early)} extra={pct(early)} onPress={onDues} />
+      <MoneyRow swatch={{ backgroundColor: '#f59e0b' }} label="Advances received" value={formatInr(src.advance_received)} extra={pct(src.advance_received)} />
+      <MoneyRow swatch={{ borderWidth: 1.5, borderColor: palette.ink400 }} label="Refunds paid out" value={`− ${formatInr(src.refund_paid)}`} />
+      <View style={[st.mRow, st.mTotal]}>
+        <View style={st.sw} />
+        <Text style={[st.mLabel, { fontWeight: '700' }]}>Collected</Text>
+        <Text style={st.mVal}>{formatInr(fig.total)}</Text>
+        <View style={{ width: 16 }} />
+      </View>
+      {billed?.total ? (
+        <Text style={st.note}>
+          Billed {words}: <Text style={{ color: colors.text, fontWeight: '700' }}>{formatInr(billed.total)}</Text>. {Math.round((src.period / billed.total) * 100)}% of it is already collected; the rest is now due.
+        </Text>
+      ) : null}
+    </Card>
+  );
+}
+
+/** Appointments behind the OPD figure (MA-VOL-01): attended, no-shows, cancelled. */
+function AppointmentsCard({ fig, walkins, opd, words }: { fig: Figure; walkins: Figure | null; opd: number | null; words: string }) {
+  const v = (k: string) => fig.breakdown.find((b) => b.key === k)?.value ?? 0;
+  const attended = v('COMPLETED') + v('CHECKED_IN');
+  const noShow = v('NO_SHOW');
+  const cancelled = v('CANCELLED');
+  const waiting = v('SCHEDULED');
+  const booked = fig.total ?? 0;
+  const walk = walkins?.total ?? null;
+  // Only say the sum adds up when it does (an appointment can be attended on another day than its visit).
+  const walkNote =
+    walk == null
+      ? null
+      : opd != null && attended + walk === opd
+        ? `Plus ${walk.toLocaleString('en-IN')} walk-ins without an appointment. Attended + walk-ins = ${opd.toLocaleString('en-IN')} OPD visits.`
+        : `Plus ${walk.toLocaleString('en-IN')} walk-ins without an appointment.`;
+  if (!booked) {
+    return walkNote ? (
+      <Card>
+        <CardLabel>{`Appointments · ${words}`}</CardLabel>
+        <Text style={st.note}>{`No appointments were booked. ${walkNote}`}</Text>
+      </Card>
+    ) : null;
+  }
+  const pct = (x: number) => `${Math.round((x / booked) * 100)}%`;
+  const row = (color: object, label: string, x: number) => (
+    <View style={st.mRow} key={label}>
+      <View style={[st.sw, color]} />
+      <Text style={st.mLabel}>{label}</Text>
+      <Text style={st.mVal}>
+        {x.toLocaleString('en-IN')}
+        <Text style={st.brShare}>{`  ${pct(x)}`}</Text>
+      </Text>
+    </View>
+  );
+  return (
+    <Card>
+      <CardLabel right="Of booked">{`Appointments · ${words}`}</CardLabel>
+      <StackBar
+        parts={[
+          { value: attended, color: palette.brand700 },
+          { value: noShow, color: '#f59e0b' },
+          { value: cancelled, color: palette.ink300 },
+          { value: waiting, color: '#93c5fd' },
+        ]}
+      />
+      {row({ backgroundColor: palette.brand700 }, 'Attended', attended)}
+      {row({ backgroundColor: '#f59e0b' }, 'No-shows', noShow)}
+      {row({ backgroundColor: palette.ink300 }, 'Cancelled', cancelled)}
+      {waiting ? row({ backgroundColor: '#93c5fd' }, 'Booked, not yet seen', waiting) : null}
+      <View style={[st.mRow, st.mTotal]}>
+        <View style={st.sw} />
+        <Text style={[st.mLabel, { fontWeight: '700' }]}>Appointments booked</Text>
+        <Text style={st.mVal}>{booked.toLocaleString('en-IN')}</Text>
+      </View>
+      {walkNote ? <Text style={[st.note, { marginTop: 8 }]}>{walkNote}</Text> : null}
+    </Card>
+  );
+}
+
+/** Admissions, discharges, ALOS and ARPOB for the period (MA-VOL-02, MA-BED-02/03). */
+function MovementCard({ extras, words }: { extras: Extras; words: string }) {
+  const bedDays = (extras.inpatientsDaily?.series ?? []).reduce((a, p) => a + (p.value ?? 0), 0);
+  const ip = extras.billedForBeds?.breakdown.find((b) => b.key === 'IP')?.value ?? null;
+  const arpob = ip != null && bedDays > 0 ? ip / bedDays : null;
+  const kp = (label: string, value: string) => (
+    <View style={st.kp} key={label} accessible accessibilityLabel={`${label}: ${value}`}>
+      <Text style={st.kpLabel}>{label}</Text>
+      <Text style={st.kpValue}>{value}</Text>
+    </View>
+  );
+  return (
+    <Card>
+      <CardLabel>{`In-patient movement · ${words}`}</CardLabel>
+      <View style={st.kpGrid}>
+        {kp('Admitted', formatValue('count', extras.admissions?.total))}
+        {kp('Discharged', formatValue('count', extras.discharges?.total))}
+        {kp('Average length of stay', formatValue('days', extras.averageStay?.total))}
+        {extras.billedForBeds ? kp('Revenue per occupied bed', arpob == null ? '—' : formatInr(arpob)) : null}
+      </View>
+      {bedDays > 0 ? (
+        <Text style={[st.note, { marginTop: 10 }]}>
+          {Math.round(bedDays).toLocaleString('en-IN')} occupied bed-days (midnight census).
+          {extras.billedForBeds ? ' Revenue per occupied bed (ARPOB) is in-patient billing divided by occupied bed-days.' : ''}
+        </Text>
+      ) : null}
+    </Card>
+  );
+}
+
+/** The 20 largest dues (MA-DUE-02): bill number, UHID, payer and age only. */
+/** The bills behind Billed or Collected (bill number and UHID only), loaded when opened. */
+function BillsSheet({ visible, onClose, query, words }: { visible: boolean; onClose: () => void; query: Omit<BillsQuery, 'sort' | 'limit'>; words: string }) {
+  const { backend } = useSession();
+  const [sort, setSort] = useState<'amount' | 'date'>('amount');
+  const [data, setData] = useState<{ key: string; bills: BillsBehind | null; error: string | null } | null>(null);
+  const reqKey = JSON.stringify([query, sort]);
+  useEffect(() => {
+    if (!visible) return;
+    let active = true;
+    backend
+      .getBills({ ...query, sort, limit: 100 })
+      .then((bills) => active && setData({ key: reqKey, bills, error: null }))
+      .catch((e: unknown) => active && setData({ key: reqKey, bills: null, error: e instanceof Error ? e.message : 'Could not load the bills.' }));
+    return () => {
+      active = false;
+    };
+  }, [visible, reqKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const cur = data?.key === reqKey ? data : null;
+  const b = cur?.bills ?? null;
+  const name = query.figure === 'billed' ? 'Billed' : 'Collected';
+  return (
+    <BottomSheet visible={visible} title={`Bills behind ${name.toLowerCase()}`} onClose={onClose}>
+      <View style={{ paddingHorizontal: 6, gap: 8 }}>
+        <View style={st.row}>
+          <Text style={st.note}>{words}</Text>
+          <View style={st.cmp} accessibilityRole="radiogroup" accessibilityLabel="Sort by">
+            {(['amount', 'date'] as const).map((k) => (
+              <Pressable key={k} onPress={() => setSort(k)} accessibilityRole="radio" accessibilityState={{ checked: sort === k }} style={[st.cmpBtn, sort === k && st.cmpOn]}>
+                <Text style={[st.cmpText, sort === k && { color: colors.text }]}>{k === 'amount' ? 'Amount' : 'Latest'}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+        {!cur ? (
+          <Text style={st.note}>Loading bills…</Text>
+        ) : cur.error || !b ? (
+          <Notice icon="alert-circle-outline" tone="danger" text={cur.error ?? 'Could not load the bills.'} />
+        ) : (
+          <>
+            <Text style={st.note}>
+              {`${name} ${formatInr(b.total)}${b.upTo ? ` up to ${b.upTo}` : ''}: `}
+              <Text style={{ color: colors.text, fontWeight: '700' }}>{`${b.count.toLocaleString('en-IN')} bill${b.count === 1 ? '' : 's'}`}</Text>
+              {` for ${formatInr(b.onBills)}`}
+              {Math.abs(b.other) >= 0.5 ? `, and ${formatInr(b.other)} not on a bill (advances and refunds without a bill).` : '.'}
+            </Text>
+            {b.bills.length < b.count ? <Text style={st.note}>{`Showing ${sort === 'amount' ? 'the largest' : 'the latest'} ${b.bills.length}.`}</Text> : null}
+            <View style={[st.duesRow, st.duesHead]}>
+              <Text style={[st.duesBill, st.duesHeadText]}>Bill · UHID</Text>
+              <Text style={[st.duesPayer, st.duesHeadText]}>Bill date</Text>
+              <Text style={[st.duesAmt, st.duesHeadText]}>{query.figure === 'billed' ? 'Billed' : 'Received'}</Text>
+            </View>
+            {b.bills.map((x) => (
+              <View key={x.id} style={st.duesRow} accessible accessibilityLabel={`Bill ${x.billNumber}, UHID ${x.uhid}, ${x.billDate}${x.cancelled ? ', cancelled' : ''}, ${formatInr(x.amount)}`}>
+                <View style={st.duesBill}>
+                  <Text style={st.duesStrong}>{x.billNumber}</Text>
+                  <Text style={st.duesSmall}>{x.uhid || '—'}</Text>
+                </View>
+                <View style={st.duesPayer}>
+                  <Text style={st.duesText}>{x.billDate}</Text>
+                  {x.cancelled ? <Text style={[st.agePill, st.ageR]}>Cancelled</Text> : null}
+                </View>
+                <Text style={st.duesAmt}>{formatInr(x.amount)}</Text>
+              </View>
+            ))}
+            <Text style={st.note}>Bill number and UHID only. Each amount is that bill&apos;s part of the figure, so they add up to it.</Text>
+          </>
+        )}
+      </View>
+    </BottomSheet>
+  );
+}
+
+function DuesCard({ dues, total, sort, onSort, all, onAll }: { dues: OpenDue[] | null; total: number | null; sort: 'amount' | 'age'; onSort: (s: 'amount' | 'age') => void; all: boolean; onAll: () => void }) {
+  if (dues === null) return <Notice icon="alert-circle-outline" text="The largest dues could not be loaded." />;
+  if (!dues.length) return null;
+  const sum = dues.reduce((a, d) => a + d.amount, 0);
+  const shown = all ? dues : dues.slice(0, 8);
+  const ageTone = (a: number) => (a > 90 ? st.ageR : a > 30 ? st.ageA : st.ageG);
+  return (
+    <Card style={{ paddingHorizontal: 10 }}>
+      <View style={[st.row, { paddingHorizontal: 6, marginBottom: 6 }]}>
+        <Text style={ui.cardLabel}>{`${dues.length} LARGEST DUES NOW`}</Text>
+        <View style={st.cmp} accessibilityRole="radiogroup" accessibilityLabel="Sort by">
+          {(['amount', 'age'] as const).map((k) => (
+            <Pressable key={k} onPress={() => onSort(k)} accessibilityRole="radio" accessibilityState={{ checked: sort === k }} style={[st.cmpBtn, sort === k && st.cmpOn]}>
+              <Text style={[st.cmpText, sort === k && { color: colors.text }]}>{k === 'amount' ? 'Amount' : 'Oldest'}</Text>
+            </Pressable>
+          ))}
+        </View>
+      </View>
+      <Text style={[st.note, { paddingHorizontal: 6, marginBottom: 8 }]}>
+        Together <Text style={{ color: colors.text, fontWeight: '700' }}>{formatInr(sum)}</Text>
+        {total ? `, ${Math.round((sum / total) * 100)}% of all dues at the end of the period` : ''}.
+      </Text>
+      <View style={[st.duesRow, st.duesHead]}>
+        <Text style={[st.duesRank, st.duesHeadText]}>#</Text>
+        <Text style={[st.duesBill, st.duesHeadText]}>Bill · UHID</Text>
+        <Text style={[st.duesPayer, st.duesHeadText]}>Payer · age</Text>
+        <Text style={[st.duesAmt, st.duesHeadText]}>Due</Text>
+      </View>
+      {shown.map((d, i) => (
+        <View key={d.id} style={st.duesRow} accessible accessibilityLabel={`${i + 1}. Bill ${d.billNumber}, UHID ${d.uhid}, ${keyLabel(d.payerCategory)}, ${d.ageDays} days old, ${formatInr(d.amount)} due`}>
+          <Text style={st.duesRank}>{i + 1}</Text>
+          <View style={st.duesBill}>
+            <Text style={st.duesStrong}>{d.billNumber}</Text>
+            <Text style={st.duesSmall}>{d.uhid}</Text>
+          </View>
+          <View style={st.duesPayer}>
+            <Text style={st.duesText} numberOfLines={1}>
+              {d.payer || keyLabel(d.payerCategory)}
+            </Text>
+            <Text style={[st.agePill, ageTone(d.ageDays)]}>{`${d.ageDays} day${d.ageDays === 1 ? '' : 's'}`}</Text>
+          </View>
+          <Text style={st.duesAmt}>{formatInr(d.amount)}</Text>
+        </View>
+      ))}
+      {!all && dues.length > shown.length ? (
+        <Pressable onPress={onAll} accessibilityRole="button" style={st.more}>
+          <Text style={st.moreText}>{`Show all ${dues.length}`}</Text>
+          <Ionicons name="chevron-down" size={16} color={colors.brandText} />
+        </Pressable>
+      ) : null}
+      <Text style={[st.note, { paddingHorizontal: 6 }]}>Bill number and UHID only. Age counts days since the bill date.</Text>
+    </Card>
+  );
+}
+
+const st = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: colors.brandDark },
+  head: { backgroundColor: colors.brandDark, paddingHorizontal: 14, paddingTop: 8, paddingBottom: 14, gap: 12, borderBottomLeftRadius: 22, borderBottomRightRadius: 22 },
+  row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+  title: { flex: 1, color: '#fff', fontSize: 19, fontWeight: '700' },
+  seg: { flexDirection: 'row', backgroundColor: colors.brandDarkRaised, borderRadius: 12, padding: 3, gap: 2 },
+  segBtn: { flex: 1, height: 34, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  segIcon: { width: 40, height: 34, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  segOn: { backgroundColor: '#fff' },
+  segText: { color: palette.ink300, fontSize: 12.5, fontWeight: '600' },
+  segTextOn: { color: colors.brandDark },
+  stepper: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  stepBtn: { width: 44, height: 36, alignItems: 'center', justifyContent: 'center' },
+  stepLabel: { flex: 1, textAlign: 'center', color: '#fff', fontSize: 14.5, fontWeight: '600' },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  chip: { height: 34, maxWidth: '100%', paddingLeft: 12, paddingRight: 10, borderRadius: 999, borderWidth: 1, borderColor: colors.brandBorder, backgroundColor: colors.brandDarkRaised, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  chipOn: { backgroundColor: palette.brand100, borderColor: palette.brand100 },
+  chipText: { color: '#fff', fontSize: 12.5, fontWeight: '600', flexShrink: 1 },
+  body: { padding: 16, paddingBottom: 40, gap: 14 },
+  crumbs: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4 },
+  crumbLink: { color: colors.brandText, fontWeight: '600', fontSize: 12.5, paddingVertical: 4 },
+  crumbCur: { color: colors.text, fontWeight: '600', fontSize: 12.5 },
+  total: { fontSize: 36, lineHeight: 42, fontWeight: '700', color: colors.text },
+  cmpRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 6, flexWrap: 'wrap' },
+  cmp: { flexDirection: 'row', gap: 2, backgroundColor: colors.subtle, borderRadius: 9, padding: 2 },
+  cmpBtn: { paddingHorizontal: 9, paddingVertical: 6, borderRadius: 7 },
+  cmpOn: { backgroundColor: '#fff', boxShadow: '0 1px 2px rgba(0,0,0,0.08)' },
+  cmpText: { fontSize: 11.5, fontWeight: '600', color: colors.muted },
+  note: { fontSize: 12, color: colors.muted, marginTop: 6, lineHeight: 17 },
+  brRow: { paddingHorizontal: 8, paddingVertical: 9, borderRadius: 10, gap: 5 },
+  brTop: { flexDirection: 'row', justifyContent: 'space-between', gap: 10 },
+  brName: { flex: 1, fontSize: 13.5, fontWeight: '500', color: colors.text },
+  brVal: { fontSize: 13.5, fontWeight: '700', color: colors.text },
+  brShare: { fontSize: 12.5, fontWeight: '500', color: colors.muted },
+  bar: { height: 6, backgroundColor: colors.subtle, borderRadius: 3, overflow: 'hidden' },
+  barFill: { height: '100%', backgroundColor: palette.brand600, borderRadius: 3 },
+  mRow: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 40, paddingVertical: 4 },
+  mTotal: { borderTopWidth: 1, borderTopColor: colors.border, marginTop: 4, paddingTop: 10 },
+  sw: { width: 10, height: 10, borderRadius: 3 },
+  mLabel: { flex: 1, fontSize: 13.5, color: colors.text },
+  mVal: { fontSize: 13.5, fontWeight: '700', color: colors.text },
+  ages: { flexDirection: 'row', gap: 8 },
+  age: { flex: 1, backgroundColor: colors.subtle, borderRadius: 12, padding: 10 },
+  ageLabel: { fontSize: 11.5, color: colors.muted },
+  ageValue: { fontSize: 15, fontWeight: '700', color: colors.text },
+  kpGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  kp: { flexGrow: 1, flexBasis: '45%', backgroundColor: colors.subtle, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10 },
+  kpLabel: { fontSize: 11.5, color: colors.muted },
+  kpValue: { fontSize: 18, lineHeight: 24, fontWeight: '700', color: colors.text },
+  duesRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 6, paddingVertical: 9, borderBottomWidth: 1, borderBottomColor: colors.subtle },
+  duesHead: { borderBottomColor: colors.border, paddingVertical: 6 },
+  duesHeadText: { fontSize: 11, fontWeight: '600', color: colors.muted },
+  duesRank: { width: 20, textAlign: 'center', fontSize: 12, fontWeight: '700', color: palette.ink400 },
+  duesBill: { flex: 1 },
+  duesPayer: { flex: 1.05, gap: 2 },
+  duesAmt: { fontSize: 13.5, fontWeight: '700', color: colors.text, textAlign: 'right' },
+  duesStrong: { fontSize: 13, fontWeight: '700', color: colors.text },
+  duesSmall: { fontSize: 11.5, color: colors.muted },
+  duesText: { fontSize: 12.5, color: colors.label },
+  agePill: { alignSelf: 'flex-start', fontSize: 11, fontWeight: '700', paddingHorizontal: 6, borderRadius: 999, overflow: 'hidden' },
+  ageG: { backgroundColor: palette.brand100, color: colors.brandText },
+  ageA: { backgroundColor: '#ffedd5', color: colors.warn },
+  ageR: { backgroundColor: colors.dangerSoft, color: colors.danger },
+  more: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, paddingVertical: 12 },
+  moreText: { color: colors.brandText, fontWeight: '600', fontSize: 13.5 },
+  linkCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: colors.card, borderRadius: 18, borderWidth: 1, borderColor: colors.border, padding: 16 },
+  linkText: { color: colors.brandText, fontSize: 15, fontWeight: '600' },
+  asof: { fontSize: 12, color: colors.muted, textAlign: 'center' },
+  search: { flexDirection: 'row', alignItems: 'center', gap: 8, marginHorizontal: 8, marginBottom: 8, height: 44, borderWidth: 1, borderColor: palette.ink300, borderRadius: 12, paddingHorizontal: 12 },
+  searchInput: { flex: 1, fontSize: 16, color: colors.text },
+});

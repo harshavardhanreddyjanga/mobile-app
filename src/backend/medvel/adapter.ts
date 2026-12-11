@@ -1,0 +1,310 @@
+/**
+ * Medvel adapter: the app's backend contract on top of the Medvel API.
+ *
+ * Verified routes (apps/api/src/modules/auth/auth.routes.ts and friends):
+ *   POST   /auth/login                      mobile form → 15-min access JWT + rotating refresh token
+ *                                           new device → MFA_CODE_REQUIRED / MFA_CODE_INVALID
+ *                                           no authenticator → MFA_SETUP_REQUIRED
+ *   POST   /auth/refresh                    single-use refresh token, rotates, 30-day rolling expiry
+ *   POST   /auth/logout                     revokes by refresh token (works with an expired access token)
+ *   GET    /auth/devices, DELETE /auth/devices/:id
+ *   GET    /auth/users/:id/devices, DELETE /auth/users/:id/devices/:sid   (SUPER_ADMIN)
+ *   DELETE /auth/users/:id/totp             reset authenticator + sign out all phones (SUPER_ADMIN)
+ *   POST   /auth/totp/setup, POST /auth/totp/verify                      (authenticated)
+ *   GET    /users                            active users (for the super-admin picker)
+ *   GET    /management/insights/*            figures from the summary tables (see ./insights.ts)
+ *   GET    /management/branches              branches this user may see
+ *   GET    /management/alerts, PATCH /management/alerts/:id/read, GET|PUT /management/alerts/preferences, /management/alerts/rules
+ *
+ * Not available in this API (so not faked): per-alert "urgent" flags, custom
+ * alert rules, and separate limits for discounts, refunds and cancellations
+ * (one "large transaction" limit covers all three).
+ * Every /auth route shares one rate limit (15 requests per 15 minutes per IP),
+ * so the app refreshes only when it must.
+ */
+import { ApiError, type ApiClient } from '../../api/client';
+import {
+  type AppAlert,
+  type AppUser,
+  type AuthenticatorEnrollment,
+  type Backend,
+  type Credentials,
+  type DeviceIdentity,
+  type DirectoryUser,
+  type FigureKey,
+} from '../types';
+import type { MedvelDeviceSessionDto, MedvelMobileAuthResponse, MedvelTotpSetupResponse, MedvelUserDto } from './dto';
+import {
+  fromPreferencesPatch,
+  toAppAlert,
+  toBedsNow,
+  toBranchAccess,
+  toFigure,
+  toFilterOptions,
+  toHomeFigures,
+  toOpenDue,
+  toPreferences,
+  toAlertRule,
+  toAlertRules,
+  toBillsBehind,
+  toTargets,
+  ruleKindOut,
+  ruleThresholdOut,
+  type MedvelAlertDto,
+  type MedvelAlertRuleDto,
+  type MedvelBillsDto,
+  type MedvelTargetsDto,
+  type MedvelBedsDto,
+  type MedvelHomeDto,
+  type MedvelMetricResultDto,
+  type MedvelOpenDueDto,
+  type MedvelPreferencesDto,
+} from './insights';
+import { mapLoginError, mapRefreshError, mapTotpError, medvelRoleLabel, toAppUser, toDeviceSession, toSessionGrant } from './mappers';
+
+/** Roles that get the management app by default. Override with EXPO_PUBLIC_APP_ACCESS_ROLES. */
+export const DEFAULT_APP_ACCESS_ROLES = ['MANAGEMENT_LEVEL_1', 'MANAGEMENT_LEVEL_2', 'SUPER_ADMIN'];
+
+/**
+ * Figures hidden per role. Level 2 (department) management does not see
+ * revenue, collections or dues. Override with EXPO_PUBLIC_HIDDEN_METRICS.
+ */
+export const DEFAULT_HIDDEN_METRICS_BY_ROLE: Record<string, FigureKey[]> = {
+  MANAGEMENT_LEVEL_2: ['billed', 'collected', 'outstanding'],
+};
+
+export interface MedvelOptions {
+  http: ApiClient;
+  appAccessRoles?: string[];
+  hiddenMetricsByRole?: Record<string, FigureKey[]>;
+  now?: () => number;
+}
+
+interface EnrollmentHandle {
+  /** The short-lived web token used only to call the setup routes; memory only. */
+  token: string;
+}
+
+export function createMedvelBackend({
+  http,
+  appAccessRoles = DEFAULT_APP_ACCESS_ROLES,
+  hiddenMetricsByRole = DEFAULT_HIDDEN_METRICS_BY_ROLE,
+  now = () => Date.now(),
+}: MedvelOptions): Backend {
+  const allowed = new Set(appAccessRoles);
+
+  const mobileLoginBody = (c: Credentials, d: DeviceIdentity, code?: string) => ({
+    tenantSlug: c.organization,
+    login: c.login,
+    password: c.password,
+    deviceId: d.deviceId,
+    deviceName: d.deviceName,
+    appPlatform: d.platform,
+    appVersion: d.appVersion,
+    ...(code ? { totpCode: code } : {}),
+  });
+
+  return {
+    id: 'medvel',
+    displayName: 'Medvel',
+    organizationLabel: 'Hospital code',
+    capabilities: {
+      deviceList: true,
+      adminDeviceManagement: true,
+      adminAuthenticatorReset: true,
+      authenticatorEnrollment: true,
+      screenshotPolicy: true,
+      alerts: true,
+    },
+
+    async signIn(credentials, device, oneTimeCode) {
+      try {
+        const res = await http.request<MedvelMobileAuthResponse>('/auth/login', {
+          method: 'POST',
+          auth: false,
+          body: mobileLoginBody(credentials, device, oneTimeCode),
+        });
+        return toSessionGrant(res, now());
+      } catch (e) {
+        throw mapLoginError(e);
+      }
+    },
+
+    async refresh(refreshToken, device) {
+      try {
+        const res = await http.request<MedvelMobileAuthResponse>('/auth/refresh', {
+          method: 'POST',
+          auth: false,
+          body: { refreshToken, appVersion: device.appVersion },
+        });
+        return toSessionGrant(res, now());
+      } catch (e) {
+        throw mapRefreshError(e);
+      }
+    },
+
+    async signOut(refreshToken) {
+      await http.request<void>('/auth/logout', { method: 'POST', auth: false, body: { refreshToken } });
+    },
+
+    async beginAuthenticatorEnrollment(credentials, assertAccess) {
+      // The setup routes need an authenticated user, but a phone cannot get a mobile
+      // session before it has an authenticator. The API's documented path is a normal
+      // (non-mobile) sign-in for setup; that token stays in memory and is dropped after.
+      let res: MedvelMobileAuthResponse;
+      try {
+        res = await http.request<MedvelMobileAuthResponse>('/auth/login', {
+          method: 'POST',
+          auth: false,
+          body: { tenantSlug: credentials.organization, login: credentials.login, password: credentials.password },
+        });
+      } catch (e) {
+        throw mapLoginError(e);
+      }
+      assertAccess(toAppUser(res.user));
+      try {
+        const setup = await http.request<MedvelTotpSetupResponse>('/auth/totp/setup', { method: 'POST', token: res.token });
+        const handle: EnrollmentHandle = { token: res.token };
+        return { secret: setup.secret, otpauthUri: setup.otpauthUri, handle };
+      } catch (e) {
+        throw mapTotpError(e);
+      }
+    },
+
+    async confirmAuthenticatorEnrollment(enrollment: AuthenticatorEnrollment, code: string) {
+      const handle = enrollment.handle as EnrollmentHandle;
+      try {
+        await http.request('/auth/totp/verify', { method: 'POST', token: handle.token, body: { code } });
+      } catch (e) {
+        throw mapTotpError(e);
+      }
+    },
+
+    hasAppAccess: (user: AppUser) => allowed.has(user.role),
+    canManageOtherUsersDevices: (user: AppUser) => user.role === 'SUPER_ADMIN',
+    hiddenFigures: (user: AppUser) => hiddenMetricsByRole[user.role] ?? [],
+
+    async listMyDevices() {
+      return (await http.request<MedvelDeviceSessionDto[]>('/auth/devices')).map(toDeviceSession);
+    },
+    async revokeMyDevice(sessionId) {
+      await http.request<void>(`/auth/devices/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+    },
+    async listUsers(): Promise<DirectoryUser[]> {
+      const users = await http.request<MedvelUserDto[]>('/users');
+      return users.map((u) => ({ id: u.id, name: u.name, roleLabel: medvelRoleLabel(u.role), login: u.username ?? u.email }));
+    },
+    async listUserDevices(userId) {
+      return (await http.request<MedvelDeviceSessionDto[]>(`/auth/users/${encodeURIComponent(userId)}/devices`)).map(toDeviceSession);
+    },
+    async revokeUserDevice(userId, sessionId) {
+      await http.request<void>(`/auth/users/${encodeURIComponent(userId)}/devices/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+    },
+    async resetUserAuthenticator(userId) {
+      await http.request<void>(`/auth/users/${encodeURIComponent(userId)}/totp`, { method: 'DELETE' });
+    },
+
+    // MA-AUTH-06: the hospital's setting (GET /tenant-settings/management-app).
+    // An API without that route (404) has no setting: screenshots stay allowed.
+    async getSecurityPolicy() {
+      try {
+        const res = await http.request<{ blockScreenshots?: unknown }>('/tenant-settings/management-app');
+        return { blockScreenshots: typeof res.blockScreenshots === 'boolean' ? res.blockScreenshots : null };
+      } catch (e) {
+        if (e instanceof ApiError && e.kind === 'not_found') return { blockScreenshots: null };
+        throw e;
+      }
+    },
+
+    async getBranchAccess() {
+      return toBranchAccess(await http.request('/management/branches'));
+    },
+    async getHomeFigures(branchId) {
+      return toHomeFigures(await http.request<MedvelHomeDto>('/management/insights/home', { query: scopeQuery({ branchId }) }));
+    },
+    async getFigure(q) {
+      const query: Record<string, string> = { ...scopeQuery(q), compare: q.compare };
+      if (q.period) {
+        query.period = q.period;
+        query.offset = String(q.offset ?? 0);
+      } else if (q.from && q.to) {
+        query.from = q.from;
+        query.to = q.to;
+      }
+      if (q.groupBy) query.groupBy = q.groupBy;
+      if (q.granularity) query.granularity = q.granularity;
+      return toFigure(await http.request<MedvelMetricResultDto>(`/management/insights/metrics/${encodeURIComponent(q.figure)}`, { query }));
+    },
+    async getBedsNow(branchId) {
+      return toBedsNow(await http.request<MedvelBedsDto>('/management/insights/beds', { query: scopeQuery({ branchId }) }));
+    },
+    async getOpenDues(q) {
+      const rows = await http.request<MedvelOpenDueDto[]>('/management/insights/open-dues', {
+        query: { ...scopeQuery(q), sort: q.sort, limit: String(q.limit) },
+      });
+      return rows.map(toOpenDue);
+    },
+    async getFilterOptions(branchId) {
+      return toFilterOptions(await http.request('/management/insights/filters', { query: scopeQuery({ branchId }) }));
+    },
+    async getTargets(branchId) {
+      return toTargets(await http.request<MedvelTargetsDto>('/management/insights/targets', { query: scopeQuery({ branchId }) }));
+    },
+    async getBills(q) {
+      const query: Record<string, string> = { ...scopeQuery(q), metric: q.figure, sort: q.sort, limit: String(q.limit) };
+      if (q.period) {
+        query.period = q.period;
+        query.offset = String(q.offset ?? 0);
+      } else if (q.from && q.to) {
+        query.from = q.from;
+        query.to = q.to;
+      }
+      return toBillsBehind(await http.request<MedvelBillsDto>('/management/insights/bills', { query }));
+    },
+
+    async listAlerts(): Promise<AppAlert[]> {
+      return (await http.request<MedvelAlertDto[]>('/management/alerts', { query: { limit: '100' } })).map(toAppAlert);
+    },
+    async markAlertRead(id) {
+      await http.request(`/management/alerts/${encodeURIComponent(id)}/read`, { method: 'PATCH' });
+    },
+    async listAlertRules() {
+      return toAlertRules(await http.request('/management/alerts/rules'));
+    },
+    async createAlertRule(r) {
+      const row = toAlertRule(await http.request<MedvelAlertRuleDto>('/management/alerts/rules', {
+        method: 'POST',
+        body: { kind: ruleKindOut(r.kind), ward: r.ward, threshold: ruleThresholdOut(r.kind, r.threshold), urgent: r.urgent },
+      }));
+      if (!row) throw new Error('Unexpected alert from server');
+      return row;
+    },
+    async updateAlertRule(rule, patch) {
+      const body: Record<string, unknown> = {};
+      if (patch.enabled !== undefined) body.enabled = patch.enabled;
+      if (patch.urgent !== undefined) body.urgent = patch.urgent;
+      if (patch.threshold !== undefined) body.threshold = ruleThresholdOut(rule.kind, patch.threshold);
+      const row = toAlertRule(await http.request<MedvelAlertRuleDto>(`/management/alerts/rules/${encodeURIComponent(rule.id)}`, { method: 'PATCH', body }));
+      if (!row) throw new Error('Unexpected alert from server');
+      return row;
+    },
+    async deleteAlertRule(id) {
+      await http.request(`/management/alerts/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+    async getPreferences() {
+      return toPreferences(await http.request<MedvelPreferencesDto>('/management/alerts/preferences'));
+    },
+    async updatePreferences(patch) {
+      return toPreferences(await http.request<MedvelPreferencesDto>('/management/alerts/preferences', { method: 'PUT', body: fromPreferencesPatch(patch) }));
+    },
+  };
+}
+
+/** Branch, department and doctor as Medvel query parameters (unset ones left out). */
+function scopeQuery(q: { branchId?: string | null; departmentId?: string | null; doctorId?: string | null }): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (q.branchId) out.branchId = q.branchId;
+  if (q.departmentId) out.departmentId = q.departmentId;
+  if (q.doctorId) out.doctorId = q.doctorId;
+  return out;
+}
