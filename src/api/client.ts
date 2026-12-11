@@ -63,6 +63,7 @@ export interface ApiClientOptions {
 }
 
 export interface RequestOptions {
+  timeoutMs?: number;
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   query?: Record<string, string>;
@@ -119,10 +120,11 @@ export function createApiClient(opts: ApiClientOptions) {
     const qs = ro.query ? '?' + new URLSearchParams(ro.query).toString() : '';
     const controller = new AbortController();
     let timedOut = false;
+    const effectiveTimeoutMs = ro.timeoutMs ?? opts.timeoutMs;
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, opts.timeoutMs);
+    }, effectiveTimeoutMs);
 
     let res: Response;
     try {

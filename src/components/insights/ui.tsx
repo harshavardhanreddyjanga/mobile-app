@@ -209,17 +209,17 @@ export function BackButton({ onPress }: { onPress?: () => void }) {
   );
 }
 
-type Tab = 'home' | 'revenue' | 'patients' | 'beds' | 'settings';
+type Tab = 'home' | 'revenue' | 'ai-summary' | 'leaderboard' | 'settings';
 
-/** Bottom navigation, as in the prototype: Revenue, Patients and Beds open their figure. */
+/** Bottom navigation for the management app. */
 export function TabBar({ current }: { current: Tab }) {
   const insets = useSafeAreaInsets();
   const { canSee } = useInsights();
   const tabs: { key: Tab; label: string; icon: IconName; go: () => void }[] = [
     { key: 'home', label: 'Home', icon: 'home-outline', go: () => router.dismissTo('/') },
     ...(canSee('billed') ? [{ key: 'revenue' as Tab, label: 'Revenue', icon: 'cash-outline' as IconName, go: () => router.push('/figure/billed') }] : []),
-    { key: 'patients', label: 'Patients', icon: 'people-outline', go: () => router.push('/figure/opd') },
-    { key: 'beds', label: 'Beds', icon: 'bed-outline', go: () => router.push('/figure/occupancy') },
+    { key: 'ai-summary', label: 'AI Summary', icon: 'sparkles-outline', go: () => router.push('/ai-summary') },
+    { key: 'leaderboard', label: 'Leaderboard', icon: 'trophy-outline', go: () => router.push('/leaderboard') },
     { key: 'settings', label: 'Settings', icon: 'settings-outline', go: () => (current === 'home' ? router.push('/settings') : router.replace('/settings')) },
   ];
   return (
@@ -229,12 +229,23 @@ export function TabBar({ current }: { current: Tab }) {
         return (
           <Pressable key={t.key} onPress={on ? undefined : t.go} accessibilityRole="tab" accessibilityState={{ selected: on }} accessibilityLabel={t.label} style={s.tab}>
             <View style={[s.tabIcon, on && { backgroundColor: palette.brand100 }]}>
-              <Ionicons name={t.icon} size={21} color={on ? colors.brandText : colors.muted} />
+              {t.key === 'leaderboard' ? <LeaderboardTabIcon color={on ? colors.brandText : colors.muted} /> : <Ionicons name={t.icon} size={21} color={on ? colors.brandText : colors.muted} />}
             </View>
             <Text style={[s.tabLabel, on && { color: colors.brandText, fontWeight: '700' }]}>{t.label}</Text>
           </Pressable>
         );
       })}
+    </View>
+  );
+}
+
+function LeaderboardTabIcon({ color }: { color: string }) {
+  return (
+    <View style={{ width: 24, height: 22, alignItems: 'center', justifyContent: 'flex-end' }} accessibilityElementsHidden>
+      <View style={{ position: 'absolute', top: 0, flexDirection: 'row', gap: 3 }}>
+        {['1', '2', '3'].map((rank) => <Text key={rank} style={{ color, fontSize: 7, lineHeight: 8, fontWeight: '800' }}>{rank}</Text>)}
+      </View>
+      <Ionicons name="podium-outline" size={19} color={color} />
     </View>
   );
 }

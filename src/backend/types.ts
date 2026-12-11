@@ -174,6 +174,16 @@ export interface Figure {
   compareSources: CollectionSources | null;
 }
 
+export interface ManagementOverviewSummary {
+  summary: string;
+  generatedAt: string;
+  from: string;
+  to: string;
+  periodTo: string;
+  compareFrom: string | null;
+  compareTo: string | null;
+}
+
 export interface HomeTile {
   figure: FigureKey;
   unit: FigureUnit;
@@ -450,13 +460,13 @@ export interface Backend {
   getBranchAccess(): Promise<BranchAccess>;
   getHomeFigures(branchId: string | null): Promise<HomeFigures>;
   getFigure(query: FigureQuery): Promise<Figure>;
+  getManagementOverviewSummary(query: { period: PeriodType; offset: number; branchId: string | null }): Promise<ManagementOverviewSummary>;
   getBedsNow(branchId: string | null): Promise<BedsNow>;
   getOpenDues(query: FigureScope & { sort: 'amount' | 'age'; limit: number }): Promise<OpenDue[]>;
   getFilterOptions(branchId: string | null): Promise<FilterOptions>;
 
   getTargets(branchId: string | null): Promise<Targets>;
   getBills(query: BillsQuery): Promise<BillsBehind>;
-
   listAlerts(): Promise<AppAlert[]>;
   listAlertRules(): Promise<AlertRules>;
   createAlertRule(rule: { kind: AlertRuleKind; ward: string | null; threshold: number; urgent: boolean }): Promise<AlertRule>;

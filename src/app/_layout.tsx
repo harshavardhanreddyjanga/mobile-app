@@ -125,6 +125,8 @@ function Gate() {
         <Stack screenOptions={{ headerShown: false, animation: 'fade' }}>
           <Stack.Protected guard={signedIn}>
             <Stack.Screen name="index" />
+            <Stack.Screen name="leaderboard" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="ai-summary" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="figure/[key]" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="notifications" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />

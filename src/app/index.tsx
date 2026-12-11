@@ -1,8 +1,8 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ApiError, isTransient } from '@/api/client';
@@ -14,6 +14,7 @@ import { Logo } from '@/components/Logo';
 import { alertIcon } from '@/insights/alertIcons';
 import { FIGURES, SMALL_TILES } from '@/insights/catalogue';
 import { useInsights } from '@/insights/InsightsProvider';
+import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { changeOf, dayLabel, formatValue, weekdayName } from '@/insights/periods';
 import { formatInr, greetingFor } from '@/lib/format';
 import { useSession } from '@/session/SessionProvider';
@@ -30,8 +31,6 @@ import { colors, palette } from '@/theme';
 type Shown = { data: SavedHome; source: 'live' | 'cache'; savedAt: number };
 type Problem = { kind: 'denied' } | { kind: 'error'; message: string; transient: boolean };
 
-const REFRESH_ON_RESUME_AFTER_MS = 5 * 60 * 1000;
-
 export default function HomeScreen() {
   const { backend, cacheOwner, status } = useSession();
   const ins = useInsights();
@@ -41,7 +40,6 @@ export default function HomeScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [branchSheet, setBranchSheet] = useState(false);
-  const lastFetch = useRef(0);
   const ownerKey = cacheOwner ? `${cacheOwner.userId}@${cacheOwner.organizationId}` : '';
   const hiddenKey = hidden.join(',');
 
@@ -57,7 +55,6 @@ export default function HomeScreen() {
   const fetchLive = useCallback(
     async (isActive: () => boolean) => {
       if (!cacheOwner) return;
-      lastFetch.current = Date.now();
       try {
         const [home, beds, alerts, targets] = await Promise.all([
           backend.getHomeFigures(branchId),
@@ -114,16 +111,7 @@ export default function HomeScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerKey, branchId]);
 
-  useEffect(() => {
-    let active = true;
-    const sub = AppState.addEventListener('change', (st) => {
-      if (st === 'active' && Date.now() - lastFetch.current > REFRESH_ON_RESUME_AFTER_MS) void fetchLive(() => active);
-    });
-    return () => {
-      active = false;
-      sub.remove();
-    };
-  }, [fetchLive]);
+  usePeriodicRefresh(() => { void fetchLive(() => true); }, status === 'signed-in');
 
   const onRefresh = async () => {
     setRefreshing(true);

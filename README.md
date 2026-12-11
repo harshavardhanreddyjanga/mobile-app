@@ -43,8 +43,8 @@ The app still works against an API without the hardening branch: it then checks 
 
 ## Running on a device
 
-* **Expo Go:** `npx expo start`, scan the QR code. Everything works except: Face ID on iOS (falls back to the PIN) and the Android recents-thumbnail protection (needs a build, see below).
-* **Development build** (full behaviour): `npx expo run:android` / `npx expo run:ios`.
+* **Expo Go:** `npx expo start`, scan the QR code. Face ID on iOS falls back to the PIN, and Android recents-thumbnail protection also needs a build.
+* **Development build** (full behaviour): `npx expo run:android` / `npx expo run:ios`. After installing it, start Metro with `npx expo start --dev-client`.
 * **Test APK for phones** (`eas.json` profile `preview`): `npx eas-cli@latest build --profile preview --platform android`. **Store build:** `--profile production` (needs an `https://` API address).
 
 `ios/` and `android/` are generated. Native behaviour is configured in `app.json` and `plugins/`.
