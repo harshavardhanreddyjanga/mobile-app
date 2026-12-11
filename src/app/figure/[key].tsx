@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useLocalSearchParams } from 'expo-router';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -11,6 +11,7 @@ import { StackBar, TrendChart } from '@/components/insights/charts';
 import { BackButton, BottomSheet, BranchPill, BranchSheet, Card, CardLabel, ChangeChip, Initials, Notice, OptionRow, s as ui } from '@/components/insights/ui';
 import { FIGURES, isFigureKey, keyLabel } from '@/insights/catalogue';
 import { useInsights } from '@/insights/InsightsProvider';
+import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { addDays, compareLabel, daysBetween, formatValue, partialNote, periodLabel, periodWords, todayIn } from '@/insights/periods';
 import { formatInr } from '@/lib/format';
 import { useSession } from '@/session/SessionProvider';
@@ -93,6 +94,8 @@ export default function FigureScreen() {
   const [options, setOptions] = useState<FilterOptions | null>(null);
   const req = useRef(0);
   const allowed = canSee(key);
+  const refreshPeriodically = useCallback(() => setReload((n) => n + 1), []);
+  usePeriodicRefresh(refreshPeriodically, allowed);
 
   // Department and doctor lists for the sheets (scoped by the backend).
   useEffect(() => {
