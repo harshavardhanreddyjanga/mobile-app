@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
 import type { ReactNode } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { FigureUnit } from '@/backend/types';
@@ -138,7 +138,7 @@ export function OptionRow({ title, sub, selected, onPress, left, disabled }: { t
 }
 
 export function Initials({ name }: { name: string }) {
-  const parts = name.replace(/^Dr\.?\s+/i, '').split(/\s+/).filter(Boolean);
+  const parts = name.replace(/^(Dr|Mr|Mrs|Ms|Miss|Prof|Sri|Smt)\.?\s+/i, '').split(/\s+/).filter(Boolean);
   const t = ((parts[0]?.[0] ?? '') + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
   return (
     <View style={s.initials}>
@@ -209,15 +209,14 @@ export function BackButton({ onPress }: { onPress?: () => void }) {
   );
 }
 
-type Tab = 'home' | 'revenue' | 'ai-summary' | 'leaderboard' | 'settings';
+type Tab = 'home' | 'staff' | 'ai-summary' | 'leaderboard' | 'settings';
 
 /** Bottom navigation for the management app. */
 export function TabBar({ current }: { current: Tab }) {
   const insets = useSafeAreaInsets();
-  const { canSee } = useInsights();
   const tabs: { key: Tab; label: string; icon: IconName; go: () => void }[] = [
     { key: 'home', label: 'Home', icon: 'home-outline', go: () => router.dismissTo('/') },
-    ...(canSee('billed') ? [{ key: 'revenue' as Tab, label: 'Revenue', icon: 'cash-outline' as IconName, go: () => router.push('/figure/billed') }] : []),
+    { key: 'staff', label: 'Staff', icon: 'people-outline', go: () => router.push('/staff') },
     { key: 'ai-summary', label: 'AI Summary', icon: 'sparkles-outline', go: () => router.push('/ai-summary') },
     { key: 'leaderboard', label: 'Leaderboard', icon: 'trophy-outline', go: () => router.push('/leaderboard') },
     { key: 'settings', label: 'Settings', icon: 'settings-outline', go: () => (current === 'home' ? router.push('/settings') : router.replace('/settings')) },
@@ -266,7 +265,18 @@ export function Notice({ icon, text, tone = 'muted', onRetry }: { icon: IconName
   );
 }
 
+/** Something is loading: a spinner and what is coming (announced to screen readers). */
+export function Loading({ text }: { text: string }) {
+  return (
+    <View style={[s.notice, s.loading]} accessible accessibilityRole="progressbar" accessibilityLabel={text} accessibilityLiveRegion="polite">
+      <ActivityIndicator size="small" color={colors.brand} />
+      <Text style={[s.noticeText, { color: colors.muted }]}>{text}</Text>
+    </View>
+  );
+}
+
 export const s = StyleSheet.create({
+  loading: { justifyContent: 'center', paddingVertical: 22 },
   chip: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start', borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 },
   chipText: { fontSize: 12, fontWeight: '700' },
   chipSuffix: { fontSize: 12 },

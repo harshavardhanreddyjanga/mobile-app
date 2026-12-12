@@ -5,11 +5,11 @@ import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, Vie
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ApiError } from '@/api/client';
-import type { BillsBehind, BillsQuery, CompareMode, Figure, FigureKey, FigureQuery, FilterOptions, GroupValue, OpenDue, PeriodType } from '@/backend/types';
+import type { BillPart, BillsBehind, BillsQuery, CompareMode, Figure, FigureKey, FigureQuery, FilterOptions, GroupValue, InpatientAdvances, OpenDue, PeriodType, WardsReport } from '@/backend/types';
 import { CalendarRange } from '@/components/insights/CalendarRange';
 import { StackBar, TrendChart } from '@/components/insights/charts';
-import { BackButton, BottomSheet, BranchPill, BranchSheet, Card, CardLabel, ChangeChip, Initials, Notice, OptionRow, s as ui } from '@/components/insights/ui';
-import { FIGURES, isFigureKey, keyLabel } from '@/insights/catalogue';
+import { BackButton, BottomSheet, Loading, BranchPill, BranchSheet, Card, CardLabel, ChangeChip, Initials, Notice, OptionRow, s as ui } from '@/components/insights/ui';
+import { FIGURES, isFigureKey, keyLabel, shiftLabel } from '@/insights/catalogue';
 import { useInsights } from '@/insights/InsightsProvider';
 import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { addDays, compareLabel, daysBetween, formatValue, partialNote, periodLabel, periodWords, todayIn } from '@/insights/periods';
@@ -43,8 +43,9 @@ interface Extras {
   discharges?: Figure | null;
   averageStay?: Figure | null;
   inpatientsDaily?: Figure | null;
-  billedForBeds?: Figure | null;
+  wards?: WardsReport | null;
   dues?: OpenDue[] | null;
+  advances?: InpatientAdvances | null;
 }
 
 const PERIOD_KEYS: readonly string[] = ['day', 'week', 'month', 'quarter', 'year'];
@@ -67,7 +68,7 @@ function startFrom(defaultRange: string | undefined, date: string | undefined, t
 }
 
 export default function FigureScreen() {
-  const params = useLocalSearchParams<{ key: string; date?: string; period?: string }>();
+  const params = useLocalSearchParams<{ key: string; date?: string; period?: string; dept?: string; doc?: string; docName?: string }>();
   const key: FigureKey = isFigureKey(params.key) ? params.key : 'billed';
   const info = FIGURES[key];
   const { backend } = useSession();
@@ -80,9 +81,13 @@ export default function FigureScreen() {
   const [offset, setOffset] = useState(start.offset);
   const [custom, setCustom] = useState<{ from: string; to: string } | null>(start.custom);
   const [compare, setCompare] = useState<CompareMode>('previous');
-  const [dept, setDept] = useState<string | null>(null);
-  const [doc, setDoc] = useState<{ id: string; name: string; departmentId: string | null } | null>(null);
+  // A scorecard row opens its trend: start filtered to that department or doctor.
+  const [dept, setDept] = useState<string | null>(params.dept || null);
+  const [doc, setDoc] = useState<{ id: string; name: string; departmentId: string | null } | null>(
+    params.doc ? { id: params.doc, name: params.docName || 'Doctor', departmentId: params.dept || null } : null,
+  );
   const [sheet, setSheet] = useState<Sheet>(null);
+  const [billPart, setBillPart] = useState<BillPart | undefined>(undefined);
   const [duesSort, setDuesSort] = useState<'amount' | 'age'>('amount');
   const [duesAll, setDuesAll] = useState(false);
   const [fig, setFig] = useState<Figure | null>(null);
@@ -103,18 +108,23 @@ export default function FigureScreen() {
     if (!info.department) return;
     ins.filters(branchId).then(
       (o) => active && setOptions(o),
-      () => active && setOptions({ departments: [], doctors: [] }),
+      () => active && setOptions({ departments: [], doctors: [], doctorFinance: false }),
     );
     return () => {
       active = false;
     };
   }, [branchId, info.department, ins]);
 
+  // Money for one doctor needs doctor-wise finance access (MA-PERF-02); until the
+  // access is known, money figures are not split by doctor.
+  const doctorAllowed = info.doctor && (!info.money || options?.doctorFinance === true);
   const deptId = info.department ? dept : null;
-  const docId = info.doctor ? (doc?.id ?? null) : null;
+  const docId = doctorAllowed ? (doc?.id ?? null) : null;
   const deptName = deptId ? (options?.departments.find((d) => d.id === deptId)?.name ?? fig?.groups?.find((g) => g.key === deptId)?.label ?? 'Department') : null;
 
-  const reqKey = JSON.stringify([key, branchId, period, offset, custom, compare, deptId, docId, duesSort, reload]);
+  // Finance access only changes what is loaded when one doctor is chosen.
+  const financeKey = docId ? (options?.doctorFinance ?? null) : null;
+  const reqKey = JSON.stringify([key, branchId, period, offset, custom, compare, deptId, docId, duesSort, reload, financeKey]);
   const loading = allowed && doneKey !== reqKey;
 
   useEffect(() => {
@@ -123,7 +133,7 @@ export default function FigureScreen() {
     const myKey = reqKey;
     const scope = { branchId, departmentId: deptId, doctorId: docId };
     const when = custom ? { from: custom.from, to: custom.to } : { period: period ?? 'day', offset };
-    const groupBy: FigureQuery['groupBy'] = info.department && !deptId ? 'department' : info.doctor && deptId && !docId ? 'doctor' : undefined;
+    const groupBy: FigureQuery['groupBy'] = info.department && !deptId ? 'department' : doctorAllowed && deptId && !docId ? 'doctor' : undefined;
     const q = (figure: FigureKey, extra: Partial<FigureQuery> = {}): FigureQuery => ({ figure, compare, ...scope, ...when, ...extra });
     const opt = <T,>(p: Promise<T>) => p.catch(() => null);
     (async () => {
@@ -135,6 +145,9 @@ export default function FigureScreen() {
             Promise.all([opt(backend.getFigure(q('appointments'))), opt(backend.getFigure(q('walkins')))]).then(([appointments, walkins]) => ({ appointments, walkins })),
           );
         }
+        // Wards (bed-days, average stay, ARPOB) are not split by doctor without doctor-wise finance access.
+        const wardsOk = !docId || financeKey === true;
+        const wards = () => (wardsOk ? opt(backend.getWards({ ...scope, ...when })) : Promise.resolve(null));
         if (key === 'inpatients' || key === 'occupancy') {
           extraJobs.push(
             Promise.all([
@@ -143,11 +156,16 @@ export default function FigureScreen() {
               opt(backend.getFigure(q('averageStay'))),
               // Daily readings, so occupied bed-days are exact for any period.
               opt(backend.getFigure(q('inpatients', { granularity: 'day', compare: 'previous' }))),
-              canSee('billed') ? opt(backend.getFigure(q('billed'))) : Promise.resolve(null),
-            ]).then(([admissions, discharges, averageStay, inpatientsDaily, billedForBeds]) => ({ admissions, discharges, averageStay, inpatientsDaily, billedForBeds })),
+              wards(),
+            ]).then(([admissions, discharges, averageStay, inpatientsDaily, wards]) => ({ admissions, discharges, averageStay, inpatientsDaily, wards })),
           );
         }
-        if (key === 'outstanding') extraJobs.push(opt(backend.getOpenDues({ ...scope, sort: duesSort, limit: 20 })).then((dues) => ({ dues })));
+        if (key === 'averageStay') extraJobs.push(wards().then((w) => ({ wards: w })));
+        if (key === 'outstanding') {
+          extraJobs.push(opt(backend.getOpenDues({ ...scope, sort: duesSort, limit: 20 })).then((dues) => ({ dues })));
+          // Advances are held per admission, not per doctor.
+          if (!docId) extraJobs.push(opt(backend.getInpatientAdvances({ branchId, departmentId: deptId, limit: 20 })).then((advances) => ({ advances })));
+        }
         const [main, ...more] = await Promise.all([backend.getFigure(q(key, groupBy ? { groupBy } : {})), ...extraJobs]);
         if (id !== req.current) return;
         // An alert for a day the phone counts differently: show exactly that day.
@@ -167,7 +185,7 @@ export default function FigureScreen() {
         if (id === req.current) setDoneKey(myKey);
       }
     })();
-  }, [key, branchId, period, offset, custom, compare, deptId, docId, duesSort, reload, allowed]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [key, branchId, period, offset, custom, compare, deptId, docId, duesSort, reload, allowed, financeKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const choosePeriod = (p: PeriodType) => {
     setCustom(null);
@@ -219,7 +237,7 @@ export default function FigureScreen() {
             {info.department || info.doctor ? (
               <View style={st.chips}>
                 {info.department ? <Chip on={!!deptId} label={deptName ?? 'All departments'} onPress={() => setSheet('dept')} /> : null}
-                {info.doctor ? <Chip on={!!docId} label={doc?.name ?? `All ${info.doctorLabel.toLowerCase()}s`} onPress={() => setSheet('doc')} /> : null}
+                {doctorAllowed ? <Chip on={!!docId} label={doc?.name ?? `All ${info.doctorLabel.toLowerCase()}s`} onPress={() => setSheet('doc')} /> : null}
                 {deptId || docId ? (
                   <Pressable
                     onPress={() => {
@@ -279,7 +297,7 @@ export default function FigureScreen() {
               <Notice icon={error.denied ? 'lock-closed-outline' : 'alert-circle-outline'} tone={error.denied ? 'muted' : 'danger'} text={error.message} onRetry={error.denied ? undefined : () => setReload((n) => n + 1)} />
             ) : null}
             {error && fig ? <Notice icon="cloud-offline-outline" tone="warn" text={`${error.message} Showing the last figures loaded.`} onRetry={() => setReload((n) => n + 1)} /> : null}
-            {!fig && !error ? <Notice icon="hourglass-outline" text="Loading…" /> : null}
+            {!fig && !error ? <Loading text="Loading…" /> : null}
 
             {fig ? (
               fig.unavailable ? (
@@ -305,9 +323,19 @@ export default function FigureScreen() {
                     {fig.upTo ? <Text style={st.note}>{partialNote(custom ? null : period, compare, fig.from, fig.to, fig.upTo)}</Text> : null}
                   </Card>
 
+                  {key === 'billed' && fig.parts ? (
+                    <RevenueCard
+                      fig={fig}
+                      words={words}
+                      onPart={(part) => {
+                        setBillPart(part);
+                        setSheet('bills');
+                      }}
+                    />
+                  ) : null}
                   {key === 'collected' ? <MoneyCard fig={fig} billed={extras.billed ?? null} words={words} onDues={() => setSheet('dues')} /> : null}
                   {key === 'opd' && extras.appointments ? <AppointmentsCard fig={extras.appointments} walkins={extras.walkins ?? null} opd={fig.total} words={words} /> : null}
-                  {(key === 'inpatients' || key === 'occupancy') && extras.admissions ? <MovementCard extras={extras} words={words} /> : null}
+                  {(key === 'inpatients' || key === 'occupancy') && extras.admissions ? <MovementCard extras={extras} words={words} money={canSee('billed')} /> : null}
 
                   {fig.series.length ? (
                     <Card>
@@ -352,7 +380,25 @@ export default function FigureScreen() {
                       share={fig.kind !== 'occupancy'}
                     />
                   ) : null}
+                  {key === 'collected' && fig.counters?.length ? (
+                    <Breakdown
+                      title="By counter (who took the money)"
+                      unit={fig.unit}
+                      rows={fig.counters.map((c) => ({ ...c, departmentId: null, departmentName: null }))}
+                      share
+                    />
+                  ) : null}
+                  {key === 'collected' && fig.shifts?.length ? (
+                    <Breakdown
+                      title="By shift"
+                      unit={fig.unit}
+                      rows={fig.shifts.map((c) => ({ ...c, label: shiftLabel(c.key), departmentId: null, departmentName: null }))}
+                      share
+                    />
+                  ) : null}
+                  {(key === 'inpatients' || key === 'occupancy' || key === 'averageStay') && extras.wards ? <WardsCard report={extras.wards} words={words} money={canSee('billed')} /> : null}
 
+                  {key === 'outstanding' && extras.advances !== undefined ? <AdvancesCard data={extras.advances} /> : null}
                   {key === 'outstanding' ? (
                     <DuesCard
                       dues={extras.dues ?? null}
@@ -365,7 +411,13 @@ export default function FigureScreen() {
                   ) : null}
 
                   {(key === 'billed' || key === 'collected') && fig.total != null ? (
-                    <Pressable onPress={() => setSheet('bills')} accessibilityRole="button" style={({ pressed }) => [st.linkCard, pressed && { opacity: 0.7 }]}>
+                    <Pressable
+                      onPress={() => {
+                        setBillPart(undefined);
+                        setSheet('bills');
+                      }}
+                      accessibilityRole="button"
+                      style={({ pressed }) => [st.linkCard, pressed && { opacity: 0.7 }]}>
                       <Text style={st.linkText}>View the bills behind this figure</Text>
                       <Ionicons name="chevron-forward" size={18} color={colors.brandText} />
                     </Pressable>
@@ -429,7 +481,7 @@ export default function FigureScreen() {
           visible={sheet === 'bills'}
           onClose={() => setSheet(null)}
           words={words}
-          query={{ figure: key, branchId, departmentId: deptId, doctorId: docId, ...(custom ? { from: custom.from, to: custom.to } : { period: period ?? 'day', offset }) }}
+          query={{ figure: key, part: key === 'billed' ? billPart : undefined, branchId, departmentId: deptId, doctorId: docId, ...(custom ? { from: custom.from, to: custom.to } : { period: period ?? 'day', offset }) }}
         />
       ) : null}
       {key === 'collected' && fig?.sources ? (
@@ -584,7 +636,7 @@ function Breakdown({ title, unit, rows, share, onPick }: { title: string; unit: 
   );
 }
 
-function MoneyRow({ swatch, label, value, extra, onPress }: { swatch: object; label: string; value: string; extra?: string; onPress?: () => void }) {
+function MoneyRow({ swatch, label, value, extra, onPress, hint }: { swatch: object; label: string; value: string; extra?: string; onPress?: () => void; hint?: string }) {
   const inner = (
     <>
       <View style={[st.sw, swatch]} />
@@ -597,7 +649,7 @@ function MoneyRow({ swatch, label, value, extra, onPress }: { swatch: object; la
     </>
   );
   return onPress ? (
-    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`${label}: ${value}. See by age`} style={st.mRow}>
+    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`${label}: ${value}`} accessibilityHint={hint} style={st.mRow}>
       {inner}
     </Pressable>
   ) : (
@@ -623,7 +675,7 @@ function MoneyCard({ fig, billed, words, onDues }: { fig: Figure; billed: Figure
         ]}
       />
       <MoneyRow swatch={{ backgroundColor: palette.brand700 }} label={`Bills raised ${words}`} value={formatInr(src.period)} extra={pct(src.period)} />
-      <MoneyRow swatch={{ backgroundColor: '#60a5fa' }} label="Earlier dues paid" value={formatInr(early)} extra={pct(early)} onPress={onDues} />
+      <MoneyRow swatch={{ backgroundColor: '#60a5fa' }} label="Earlier dues paid" value={formatInr(early)} extra={pct(early)} onPress={onDues} hint="Shows these dues by age" />
       <MoneyRow swatch={{ backgroundColor: '#f59e0b' }} label="Advances received" value={formatInr(src.advance_received)} extra={pct(src.advance_received)} />
       <MoneyRow swatch={{ borderWidth: 1.5, borderColor: palette.ink400 }} label="Refunds paid out" value={`− ${formatInr(src.refund_paid)}`} />
       <View style={[st.mRow, st.mTotal]}>
@@ -702,10 +754,10 @@ function AppointmentsCard({ fig, walkins, opd, words }: { fig: Figure; walkins: 
 }
 
 /** Admissions, discharges, ALOS and ARPOB for the period (MA-VOL-02, MA-BED-02/03). */
-function MovementCard({ extras, words }: { extras: Extras; words: string }) {
-  const bedDays = (extras.inpatientsDaily?.series ?? []).reduce((a, p) => a + (p.value ?? 0), 0);
-  const ip = extras.billedForBeds?.breakdown.find((b) => b.key === 'IP')?.value ?? null;
-  const arpob = ip != null && bedDays > 0 ? ip / bedDays : null;
+function MovementCard({ extras, words, money }: { extras: Extras; words: string; money: boolean }) {
+  const bedDays = extras.wards?.totals.bedDays ?? (extras.inpatientsDaily?.series ?? []).reduce((a, p) => a + (p.value ?? 0), 0);
+  const showArpob = money && !!extras.wards;
+  const arpob = extras.wards?.totals.arpob ?? null;
   const kp = (label: string, value: string) => (
     <View style={st.kp} key={label} accessible accessibilityLabel={`${label}: ${value}`}>
       <Text style={st.kpLabel}>{label}</Text>
@@ -719,19 +771,162 @@ function MovementCard({ extras, words }: { extras: Extras; words: string }) {
         {kp('Admitted', formatValue('count', extras.admissions?.total))}
         {kp('Discharged', formatValue('count', extras.discharges?.total))}
         {kp('Average length of stay', formatValue('days', extras.averageStay?.total))}
-        {extras.billedForBeds ? kp('Revenue per occupied bed', arpob == null ? '—' : formatInr(arpob)) : null}
+        {showArpob ? kp('Revenue per occupied bed', arpob == null ? '—' : formatInr(arpob)) : null}
       </View>
       {bedDays > 0 ? (
         <Text style={[st.note, { marginTop: 10 }]}>
           {Math.round(bedDays).toLocaleString('en-IN')} occupied bed-days (midnight census).
-          {extras.billedForBeds ? ' Revenue per occupied bed (ARPOB) is in-patient billing divided by occupied bed-days.' : ''}
+          {showArpob ? ' Revenue per occupied bed (ARPOB) is net in-patient billing divided by occupied bed-days.' : ''}
         </Text>
       ) : null}
     </Card>
   );
 }
 
-/** The 20 largest dues (MA-DUE-02): bill number, UHID, payer and age only. */
+const PART_NAMES: Record<BillPart, string> = { gross: 'Gross billing', discounts: 'Discounts', cancelled: 'Cancellations', refunds: 'Refunds' };
+const PART_COLUMN: Record<BillPart, string> = { gross: 'Gross', discounts: 'Discount', cancelled: 'Cancelled', refunds: 'Refunded' };
+
+/** Gross billing less discounts and cancellations = billed; refunds apart (MA-REV-01). Each line opens its bills. */
+function RevenueCard({ fig, words, onPart }: { fig: Figure; words: string; onPart: (p: BillPart) => void }) {
+  const p = fig.parts;
+  if (!p) return null;
+  const c = fig.compareParts;
+  const vs = (now: number, before: number | undefined) => {
+    if (before == null || before === 0) return undefined;
+    const pct = Math.round(((now - before) / Math.abs(before)) * 100);
+    return `${pct > 0 ? '+' : ''}${pct}%`;
+  };
+  const open = (part: BillPart) => () => onPart(part);
+  const hint = 'Shows the bills behind this line';
+  return (
+    <Card>
+      <CardLabel right={c ? 'vs before' : undefined}>{`Revenue · ${words}`}</CardLabel>
+      <MoneyRow swatch={{ backgroundColor: palette.brand700 }} label="Gross billing" value={formatInr(p.gross)} extra={vs(p.gross, c?.gross)} onPress={open('gross')} hint={hint} />
+      <MoneyRow swatch={{ backgroundColor: '#f59e0b' }} label="Discounts" value={`− ${formatInr(p.discounts)}`} extra={vs(p.discounts, c?.discounts)} onPress={open('discounts')} hint={hint} />
+      <MoneyRow swatch={{ backgroundColor: palette.ink300 }} label="Cancellations" value={`− ${formatInr(p.cancelled)}`} extra={vs(p.cancelled, c?.cancelled)} onPress={open('cancelled')} hint={hint} />
+      <View style={[st.mRow, st.mTotal]}>
+        <View style={st.sw} />
+        <Text style={[st.mLabel, { fontWeight: '700' }]}>Net billed</Text>
+        <Text style={st.mVal}>{formatInr(fig.total ?? p.gross - p.discounts - p.cancelled)}</Text>
+        <View style={{ width: 16 }} />
+      </View>
+      <MoneyRow swatch={{ borderWidth: 1.5, borderColor: palette.ink400 }} label="Refunds paid out" value={formatInr(p.refunds)} extra={vs(p.refunds, c?.refunds)} onPress={open('refunds')} hint={hint} />
+      <Text style={st.note}>Refunds are money paid back on earlier bills: they lower collections, not billing.</Text>
+    </Card>
+  );
+}
+
+/** Each ward over the period: bed-days, discharges, average stay and ARPOB (MA-BED-02/03). */
+function WardsCard({ report, words, money }: { report: WardsReport; words: string; money: boolean }) {
+  const rows = report.wards.filter((w) => w.bedDays > 0 || w.discharges > 0 || (money && w.ipNet !== 0));
+  if (!rows.length) return null;
+  const n1 = (v: number | null) => (v == null ? '—' : v.toLocaleString('en-IN', { maximumFractionDigits: 1, minimumFractionDigits: 1 }));
+  const row = (w: WardsReport['totals'], total: boolean) => (
+    <View
+      key={total ? '__total' : w.ward}
+      style={[st.duesRow, total && st.mTotal]}
+      accessible
+      accessibilityLabel={`${w.ward}: ${Math.round(w.bedDays)} bed-days, ${w.discharges} discharged, average stay ${n1(w.averageStay)} days${money ? `, revenue per occupied bed ${w.arpob == null ? 'not available' : formatInr(w.arpob)}` : ''}`}>
+      <Text style={[st.wardName, total && { fontWeight: '700' }]} numberOfLines={2}>
+        {w.ward}
+      </Text>
+      <Text style={st.wardNum}>{Math.round(w.bedDays).toLocaleString('en-IN')}</Text>
+      <Text style={st.wardNum}>{n1(w.averageStay)}</Text>
+      {money ? <Text style={st.wardMoney}>{w.arpob == null ? '—' : formatInr(w.arpob)}</Text> : null}
+    </View>
+  );
+  return (
+    <Card style={{ paddingHorizontal: 10 }}>
+      <View style={{ paddingHorizontal: 6 }}>
+        <CardLabel>{`By ward · ${words}`}</CardLabel>
+      </View>
+      <View style={[st.duesRow, st.duesHead]}>
+        <Text style={[st.wardName, st.duesHeadText]}>Ward</Text>
+        <Text style={[st.wardNum, st.duesHeadText]}>Bed-days</Text>
+        <Text style={[st.wardNum, st.duesHeadText]}>Avg stay</Text>
+        {money ? <Text style={[st.wardMoney, st.duesHeadText]}>ARPOB</Text> : null}
+      </View>
+      {rows.map((w) => row(w, false))}
+      {rows.length > 1 ? row({ ...report.totals, ward: 'All wards' }, true) : null}
+      <Text style={[st.note, { paddingHorizontal: 6 }]}>
+        {`Bed-days from the midnight census. Average stay (days) is for patients discharged in the period.${money ? ' ARPOB is net in-patient billing per occupied bed-day.' : ''}`}
+      </Text>
+    </Card>
+  );
+}
+
+/** Patients admitted now: advance held against the running bill (MA-DUE-03). UHID only. */
+function AdvancesCard({ data }: { data: InpatientAdvances | null }) {
+  const [all, setAll] = useState(false);
+  if (data === null) return <Notice icon="alert-circle-outline" text="Advances for admitted patients could not be loaded." />;
+  const t = data.totals;
+  if (!t.inpatients) {
+    return (
+      <Card>
+        <CardLabel>Advances held now</CardLabel>
+        <Text style={st.note}>No patients are admitted right now.</Text>
+      </Card>
+    );
+  }
+  const shown = all ? data.rows : data.rows.slice(0, 8);
+  const kp = (label: string, value: string) => (
+    <View style={st.kp} key={label} accessible accessibilityLabel={`${label}: ${value}`}>
+      <Text style={st.kpLabel}>{label}</Text>
+      <Text style={st.kpValue}>{value}</Text>
+    </View>
+  );
+  return (
+    <Card style={{ paddingHorizontal: 10 }}>
+      <View style={{ paddingHorizontal: 6 }}>
+        <CardLabel>Advances held now</CardLabel>
+        <View style={st.kpGrid}>
+          {kp('Admitted patients', t.inpatients.toLocaleString('en-IN'))}
+          {kp('Advance held', formatInr(t.advanceHeld))}
+          {kp('Running bills', formatInr(t.runningBill))}
+          {kp('Bill above advance', `${t.aboveAdvance.toLocaleString('en-IN')} · ${formatInr(t.shortfall)}`)}
+        </View>
+      </View>
+      {shown.length ? (
+        <>
+          <View style={[st.duesRow, st.duesHead, { marginTop: 10 }]}>
+            <Text style={[st.duesBill, st.duesHeadText]}>UHID · ward</Text>
+            <Text style={[st.duesPayer, st.duesHeadText]}>Advance · bill</Text>
+            <Text style={[st.duesAmt, st.duesHeadText]}>Short by</Text>
+          </View>
+          {shown.map((r) => (
+            <View
+              key={r.id}
+              style={st.duesRow}
+              accessible
+              accessibilityLabel={`UHID ${r.uhid}${r.ward ? `, ${r.ward}` : ''}, advance ${formatInr(r.advanceHeld)}, running bill ${formatInr(r.runningBill)}${r.billAboveAdvance ? `, short by ${formatInr(r.shortfall)}` : ', covered'}`}>
+              <View style={st.duesBill}>
+                <Text style={st.duesStrong}>{r.uhid || '—'}</Text>
+                <Text style={st.duesSmall} numberOfLines={1}>
+                  {[r.ward, r.departmentName].filter(Boolean).join(' · ') || '—'}
+                </Text>
+              </View>
+              <View style={st.duesPayer}>
+                <Text style={st.duesText}>{formatInr(r.advanceHeld)}</Text>
+                <Text style={st.duesSmall}>{formatInr(r.runningBill)}</Text>
+              </View>
+              <Text style={[st.duesAmt, r.billAboveAdvance && { color: colors.danger }]}>{r.billAboveAdvance ? formatInr(r.shortfall) : 'Covered'}</Text>
+            </View>
+          ))}
+          {!all && data.rows.length > shown.length ? (
+            <Pressable onPress={() => setAll(true)} accessibilityRole="button" style={st.more}>
+              <Text style={st.moreText}>{`Show all ${data.rows.length}`}</Text>
+              <Ionicons name="chevron-down" size={16} color={colors.brandText} />
+            </Pressable>
+          ) : null}
+        </>
+      ) : null}
+      <Text style={[st.note, { paddingHorizontal: 6 }]}>
+        {`UHID only. Running bill is what is still unpaid on the patient's bills so far.${data.rows.length < t.inpatients ? ` Showing the ${data.rows.length} with the largest shortfall.` : ''}`}
+      </Text>
+    </Card>
+  );
+}
+
 /** The bills behind Billed or Collected (bill number and UHID only), loaded when opened. */
 function BillsSheet({ visible, onClose, query, words }: { visible: boolean; onClose: () => void; query: Omit<BillsQuery, 'sort' | 'limit'>; words: string }) {
   const { backend } = useSession();
@@ -751,7 +946,8 @@ function BillsSheet({ visible, onClose, query, words }: { visible: boolean; onCl
   }, [visible, reqKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const cur = data?.key === reqKey ? data : null;
   const b = cur?.bills ?? null;
-  const name = query.figure === 'billed' ? 'Billed' : 'Collected';
+  const part = query.figure === 'billed' ? query.part : undefined;
+  const name = part ? PART_NAMES[part] : query.figure === 'billed' ? 'Billed' : 'Collected';
   return (
     <BottomSheet visible={visible} title={`Bills behind ${name.toLowerCase()}`} onClose={onClose}>
       <View style={{ paddingHorizontal: 6, gap: 8 }}>
@@ -775,13 +971,13 @@ function BillsSheet({ visible, onClose, query, words }: { visible: boolean; onCl
               {`${name} ${formatInr(b.total)}${b.upTo ? ` up to ${b.upTo}` : ''}: `}
               <Text style={{ color: colors.text, fontWeight: '700' }}>{`${b.count.toLocaleString('en-IN')} bill${b.count === 1 ? '' : 's'}`}</Text>
               {` for ${formatInr(b.onBills)}`}
-              {Math.abs(b.other) >= 0.5 ? `, and ${formatInr(b.other)} not on a bill (advances and refunds without a bill).` : '.'}
+              {Math.abs(b.other) >= 0.5 ? `, and ${formatInr(b.other)} not on a bill${part ? '' : ' (advances and refunds without a bill)'}.` : '.'}
             </Text>
             {b.bills.length < b.count ? <Text style={st.note}>{`Showing ${sort === 'amount' ? 'the largest' : 'the latest'} ${b.bills.length}.`}</Text> : null}
             <View style={[st.duesRow, st.duesHead]}>
               <Text style={[st.duesBill, st.duesHeadText]}>Bill · UHID</Text>
               <Text style={[st.duesPayer, st.duesHeadText]}>Bill date</Text>
-              <Text style={[st.duesAmt, st.duesHeadText]}>{query.figure === 'billed' ? 'Billed' : 'Received'}</Text>
+              <Text style={[st.duesAmt, st.duesHeadText]}>{part ? PART_COLUMN[part] : query.figure === 'billed' ? 'Billed' : 'Received'}</Text>
             </View>
             {b.bills.map((x) => (
               <View key={x.id} style={st.duesRow} accessible accessibilityLabel={`Bill ${x.billNumber}, UHID ${x.uhid}, ${x.billDate}${x.cancelled ? ', cancelled' : ''}, ${formatInr(x.amount)}`}>
@@ -804,6 +1000,7 @@ function BillsSheet({ visible, onClose, query, words }: { visible: boolean; onCl
   );
 }
 
+/** The 20 largest dues (MA-DUE-02): bill number, UHID, payer and age only. */
 function DuesCard({ dues, total, sort, onSort, all, onAll }: { dues: OpenDue[] | null; total: number | null; sort: 'amount' | 'age'; onSort: (s: 'amount' | 'age') => void; all: boolean; onAll: () => void }) {
   if (dues === null) return <Notice icon="alert-circle-outline" text="The largest dues could not be loaded." />;
   if (!dues.length) return null;
@@ -860,6 +1057,9 @@ function DuesCard({ dues, total, sort, onSort, all, onAll }: { dues: OpenDue[] |
 }
 
 const st = StyleSheet.create({
+  wardName: { flex: 1.6, color: colors.text, fontSize: 13 },
+  wardNum: { flex: 1, textAlign: 'right', color: colors.text, fontSize: 13, fontVariant: ['tabular-nums'] },
+  wardMoney: { flex: 1.3, textAlign: 'right', color: colors.text, fontSize: 13, fontWeight: '600', fontVariant: ['tabular-nums'] },
   screen: { flex: 1, backgroundColor: colors.brandDark },
   head: { backgroundColor: colors.brandDark, paddingHorizontal: 14, paddingTop: 8, paddingBottom: 14, gap: 12, borderBottomLeftRadius: 22, borderBottomRightRadius: 22 },
   row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },

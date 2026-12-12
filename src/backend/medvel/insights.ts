@@ -10,6 +10,7 @@
  * Money arrives in paise and leaves here in rupees.
  */
 import type {
+  StaffDirectory,
   AlertRule,
   AlertRuleKind,
   AlertRules,
@@ -28,6 +29,11 @@ import type {
   HomeFigures,
   OpenDue,
   UserPreferences,
+  BillPart,
+  RevenueParts,
+  WardFigures,
+  WardsReport,
+  InpatientAdvances,
 } from '../types';
 
 const FIGURES: readonly FigureKey[] = [
@@ -79,6 +85,22 @@ export interface MedvelMetricResultDto {
   groups: { key: string; label: string; departmentId: string | null; departmentName: string | null; value: number | null; compareValue: number | null }[] | null;
   sources: MedvelSourcesDto | null;
   compareSources: MedvelSourcesDto | null;
+  /** Newer servers only. */
+  parts?: MedvelPartsDto | null;
+  compareParts?: MedvelPartsDto | null;
+  counters?: { key: string; label: string; value: number; compareValue: number | null }[] | null;
+  shifts?: { key: string; value: number; compareValue: number | null }[] | null;
+}
+
+export interface MedvelPartsDto { gross: number; discounts: number; cancelled: number; refunds: number }
+
+export interface MedvelWardRowDto { ward: string; bedDays: number; ipNetPaise: number | null; arpobPaise: number | null; discharges: number; averageStayDays: number | null }
+export interface MedvelWardsDto { from: string; to: string; refreshedAt: string | null; totals: MedvelWardRowDto; wards: MedvelWardRowDto[] }
+
+export interface MedvelInpatientAdvancesDto {
+  asOf: string;
+  totals: { inpatients: number; advanceHeldPaise: number; runningBillPaise: number; aboveAdvance: number; shortfallPaise: number };
+  rows: { visitId: string; admissionNumber: string | null; uhid: string; departmentName: string | null; ward: string | null; admittedOn: string | null; advanceHeldPaise: number; runningBillPaise: number; shortfallPaise: number; billAboveAdvance: boolean }[];
 }
 
 export interface MedvelHomeDto {
@@ -170,6 +192,7 @@ export interface MedvelTargetsDto {
 
 export interface MedvelBillsDto {
   metric: 'billed' | 'collected';
+  part?: BillPart | null;
   from: string;
   to: string;
   upTo: { slot: number; time: string } | null;
@@ -221,8 +244,51 @@ export function toFigure(d: MedvelMetricResultDto): Figure {
     groups: d.groups ? d.groups.map((g) => ({ ...g, value: s(g.value), compareValue: s(g.compareValue) })) : null,
     sources: toSources(d.sources),
     compareSources: toSources(d.compareSources),
+    parts: toParts(d.parts),
+    compareParts: toParts(d.compareParts),
+    counters: d.counters ? d.counters.map((c) => ({ key: c.key, label: c.label, value: rupees(c.value), compareValue: c.compareValue == null ? null : rupees(c.compareValue) })) : null,
+    shifts: d.shifts ? d.shifts.map((c) => ({ key: c.key, value: rupees(c.value), compareValue: c.compareValue == null ? null : rupees(c.compareValue) })) : null,
   };
 }
+
+function toParts(p: MedvelPartsDto | null | undefined): RevenueParts | null {
+  if (!p) return null;
+  return { gross: rupees(p.gross), discounts: rupees(p.discounts), cancelled: rupees(p.cancelled), refunds: rupees(p.refunds) };
+}
+
+const toWard = (w: MedvelWardRowDto): WardFigures => ({
+  ward: w.ward,
+  bedDays: w.bedDays,
+  ipNet: w.ipNetPaise == null ? null : rupees(w.ipNetPaise),
+  arpob: w.arpobPaise == null ? null : rupees(w.arpobPaise),
+  discharges: w.discharges,
+  averageStay: w.averageStayDays,
+});
+
+export const toWardsReport = (d: MedvelWardsDto): WardsReport => ({ from: d.from, to: d.to, refreshedAt: d.refreshedAt, totals: toWard(d.totals), wards: (d.wards ?? []).map(toWard) });
+
+export const toInpatientAdvances = (d: MedvelInpatientAdvancesDto): InpatientAdvances => ({
+  asOf: d.asOf,
+  totals: {
+    inpatients: d.totals.inpatients,
+    advanceHeld: rupees(d.totals.advanceHeldPaise),
+    runningBill: rupees(d.totals.runningBillPaise),
+    aboveAdvance: d.totals.aboveAdvance,
+    shortfall: rupees(d.totals.shortfallPaise),
+  },
+  rows: (d.rows ?? []).map((r) => ({
+    id: r.visitId,
+    admissionNumber: r.admissionNumber,
+    uhid: r.uhid,
+    departmentName: r.departmentName,
+    ward: r.ward,
+    admittedOn: r.admittedOn,
+    advanceHeld: rupees(r.advanceHeldPaise),
+    runningBill: rupees(r.runningBillPaise),
+    shortfall: rupees(r.shortfallPaise),
+    billAboveAdvance: r.billAboveAdvance,
+  })),
+});
 
 export function toHomeFigures(d: MedvelHomeDto): HomeFigures {
   return {
@@ -263,7 +329,7 @@ export function toBranchAccess(d: { branches?: { id: string; name: string }[]; c
   return { branches: (d.branches ?? []).map((b) => ({ id: b.id, name: b.name })), canViewAll: d.canViewAll === true };
 }
 
-export const toFilterOptions = (d: FilterOptions): FilterOptions => ({ departments: d.departments ?? [], doctors: d.doctors ?? [] });
+export const toFilterOptions = (d: Partial<FilterOptions>): FilterOptions => ({ departments: d.departments ?? [], doctors: d.doctors ?? [], doctorFinance: d.doctorFinance === true });
 
 const money = (paise: number) => {
   const v = paise / 100;
@@ -472,6 +538,7 @@ export function toTargets(d: MedvelTargetsDto): Targets {
 export function toBillsBehind(d: MedvelBillsDto): BillsBehind {
   return {
     figure: d.metric,
+    part: d.part ?? null,
     from: d.from,
     to: d.to,
     upTo: d.upTo?.time ?? null,
@@ -481,4 +548,21 @@ export function toBillsBehind(d: MedvelBillsDto): BillsBehind {
     count: d.count,
     bills: d.bills.map((b) => ({ id: b.invoiceId, billNumber: b.billNumber, uhid: b.uhid, cancelled: b.cancelled, billDate: b.billDate, amount: rupees(b.amountPaise) })),
   };
+}
+
+type StaffDto = {
+  updatedAt: string;
+  total: number;
+  doctors?: number;
+  departments: { id: string | null; name: string; branchName: string | null; doctors?: number; staff: { id: string; code: string | null; name: string; designation: string | null; type: string | null; doctor?: boolean }[] }[];
+};
+
+/** Staff by department; older APIs without doctors still map (nobody marked as a doctor). */
+export function toStaffDirectory(d: StaffDto): StaffDirectory {
+  const departments = (d.departments ?? []).map((g) => {
+    const staff = (g.staff ?? []).map((p) => ({ id: p.id, code: p.code ?? '', name: p.name, designation: p.designation ?? null, type: p.type ?? null, doctor: p.doctor === true }));
+    return { id: g.id, name: g.name, branchName: g.branchName ?? null, doctors: staff.filter((p) => p.doctor).length, staff };
+  });
+  const listed = departments.reduce((n, g) => n + g.staff.length, 0);
+  return { updatedAt: d.updatedAt, total: listed, doctors: departments.reduce((n, g) => n + g.doctors, 0), departments };
 }

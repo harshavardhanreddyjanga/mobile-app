@@ -4,10 +4,11 @@ import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'r
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { Figure, GroupValue, PeriodType } from '@/backend/types';
-import { BackButton, BranchPill, BranchSheet, Card, Notice, TabBar } from '@/components/insights/ui';
+import { Scorecard } from '@/components/insights/Scorecard';
+import { BackButton, BranchPill, BranchSheet, Card, Loading, Notice, TabBar } from '@/components/insights/ui';
 import { formatInr } from '@/lib/format';
 import { useInsights } from '@/insights/InsightsProvider';
-import { periodLabel } from '@/insights/periods';
+import { periodLabel, periodWords } from '@/insights/periods';
 import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { useSession } from '@/session/SessionProvider';
 import { colors, palette } from '@/theme';
@@ -25,8 +26,14 @@ const MEDALS = ['#f4bd35', '#a8b1be', '#c8824a'];
 
 export default function LeaderboardScreen() {
   const { backend } = useSession();
-  const { branchId, branchName, canSee } = useInsights();
-  const [mode, setMode] = useState<ViewMode>('doctors');
+  const ins = useInsights();
+  const { branchId, branchName, canSee } = ins;
+  const hasRevenueAccess = canSee('billed');
+  const [view, setView] = useState<'rankings' | 'scorecards'>(hasRevenueAccess ? 'rankings' : 'scorecards');
+  const [mode, setMode] = useState<ViewMode>('departments');
+  // Revenue by doctor needs doctor-wise finance access (MA-PERF-02); the API enforces it too.
+  const [doctorFinance, setDoctorFinance] = useState(false);
+  const [scoreRange, setScoreRange] = useState<{ period: PeriodType; offset: number; from: string; periodTo: string } | null>(null);
   const [department, setDepartment] = useState<SelectedDepartment | null>(null);
   const [period, setPeriod] = useState<PeriodType>('month');
   const [offset, setOffset] = useState(0);
@@ -38,13 +45,20 @@ export default function LeaderboardScreen() {
   const [reload, setReload] = useState(0);
   const sequence = useRef(0);
 
-  const hasRevenueAccess = canSee('billed');
+  useEffect(() => {
+    let active = true;
+    ins.filters(branchId).then((o) => active && setDoctorFinance(o.doctorFinance), () => active && setDoctorFinance(false));
+    return () => {
+      active = false;
+    };
+  }, [branchId, ins]);
+  const rankingsOn = hasRevenueAccess && view === 'rankings';
   const refreshPeriodically = useCallback(() => setReload((value) => value + 1), []);
-  usePeriodicRefresh(refreshPeriodically, hasRevenueAccess);
-  const effectiveGroupMode = department ? 'doctors' : mode;
+  usePeriodicRefresh(refreshPeriodically, rankingsOn);
+  const effectiveGroupMode = !doctorFinance ? 'departments' : department ? 'doctors' : mode;
   const requestKey = `${branchId ?? 'all'}:${effectiveGroupMode}:${department?.id ?? ''}:${period}:${offset}:${reload}`;
   useEffect(() => {
-    if (!hasRevenueAccess) return;
+    if (!rankingsOn) return;
     let active = true;
     const id = ++sequence.current;
     const myKey = requestKey;
@@ -69,12 +83,14 @@ export default function LeaderboardScreen() {
       }
     });
     return () => { active = false; };
-  }, [backend, branchId, department?.id, effectiveGroupMode, hasRevenueAccess, offset, period, reload, requestKey]);
+  }, [backend, branchId, department?.id, effectiveGroupMode, rankingsOn, offset, period, reload, requestKey]);
 
   const groups = [...(figure?.groups ?? [])].sort((a, b) => (b.value ?? -Infinity) - (a.value ?? -Infinity));
-  const periodName = figure ? periodLabel(period, offset, figure.from, figure.periodTo) : '';
+  const busy = rankingsOn && doneKey !== requestKey;
+  const words = periodWords(period, offset);
+  const range = view === 'rankings' ? (figure && !busy ? { from: figure.from, periodTo: figure.periodTo } : null) : scoreRange?.period === period && scoreRange.offset === offset ? scoreRange : null;
+  const periodName = range ? periodLabel(period, offset, range.from, range.periodTo) : words.charAt(0).toUpperCase() + words.slice(1);
   const canGoBack = offset > OLDEST_OFFSET[period];
-  const busy = hasRevenueAccess && doneKey !== requestKey;
   const currentError = error?.key === requestKey ? error.message : null;
 
   const onRefresh = async () => {
@@ -102,7 +118,7 @@ export default function LeaderboardScreen() {
           <View style={s.intro}>
             <View style={s.heroIcon}><Ionicons name="trophy" size={23} color={palette.brand300} /></View>
             <View style={{ flex: 1 }}>
-              <Text style={s.eyebrow}>REVENUE RANKINGS</Text>
+              <Text style={s.eyebrow}>{view === 'rankings' ? 'REVENUE RANKINGS' : 'SCORECARDS'}</Text>
               <Text style={s.heroTitle}>{department ? department.name : 'Top performers'}</Text>
               <Text style={s.heroSubtitle}>{branchName} · {periodName || 'Loading period'}</Text>
             </View>
@@ -118,16 +134,27 @@ export default function LeaderboardScreen() {
         </View>
 
         <View style={s.body}>
-          {!hasRevenueAccess ? (
+          <View style={s.modeSwitch} accessibilityRole="tablist">
+            <ModeButton title="Rankings" icon="trophy-outline" selected={view === 'rankings'} onPress={() => setView('rankings')} />
+            <ModeButton title="Scorecards" icon="grid-outline" selected={view === 'scorecards'} onPress={() => setView('scorecards')} />
+          </View>
+          {view === 'scorecards' ? (
+            <>
+              <PeriodNav periodName={periodName} canGoBack={canGoBack} offset={offset} onBack={() => setOffset((n) => n - 1)} onNext={() => setOffset((n) => Math.min(0, n + 1))} />
+              <Scorecard period={period} offset={offset} onRange={setScoreRange} />
+            </>
+          ) : !hasRevenueAccess ? (
             <Notice icon="lock-closed-outline" text="Revenue rankings are not included in your account access. Ask your hospital administrator to enable revenue access." />
           ) : currentError ? (
             <Notice icon="alert-circle-outline" tone="danger" text={currentError} onRetry={() => setReload((value) => value + 1)} />
           ) : (
             <>
-              <View style={s.modeSwitch} accessibilityRole="tablist">
-                <ModeButton title="Doctors" icon="people-outline" selected={mode === 'doctors' && !department} onPress={() => selectMode('doctors')} />
-                <ModeButton title="Departments" icon="business-outline" selected={mode === 'departments' && !department} onPress={() => selectMode('departments')} />
-              </View>
+              {doctorFinance ? (
+                <View style={s.modeSwitch} accessibilityRole="tablist">
+                  <ModeButton title="Doctors" icon="people-outline" selected={mode === 'doctors' && !department} onPress={() => selectMode('doctors')} />
+                  <ModeButton title="Departments" icon="business-outline" selected={mode === 'departments' && !department} onPress={() => selectMode('departments')} />
+                </View>
+              ) : null}
 
               {department ? (
                 <Pressable onPress={() => setDepartment(null)} accessibilityRole="button" style={s.breadcrumb}>
@@ -136,27 +163,19 @@ export default function LeaderboardScreen() {
                 </Pressable>
               ) : null}
 
-              <View style={s.periodNav}>
-                <Pressable disabled={!canGoBack} onPress={() => setOffset((n) => n - 1)} accessibilityRole="button" accessibilityLabel="Previous period" style={[s.arrow, !canGoBack && s.disabled]}>
-                  <Ionicons name="chevron-back" size={19} color={colors.label} />
-                </Pressable>
-                <Text style={s.periodLabel}>{periodName || 'Loading…'}</Text>
-                <Pressable disabled={offset >= 0} onPress={() => setOffset((n) => Math.min(0, n + 1))} accessibilityRole="button" accessibilityLabel="Next period" style={[s.arrow, offset >= 0 && s.disabled]}>
-                  <Ionicons name="chevron-forward" size={19} color={colors.label} />
-                </Pressable>
-              </View>
+              <PeriodNav periodName={periodName} canGoBack={canGoBack} offset={offset} onBack={() => setOffset((n) => n - 1)} onNext={() => setOffset((n) => Math.min(0, n + 1))} />
 
               <View style={s.sectionHeading}>
                 <View>
-                  <Text style={s.sectionTitle}>{department ? `${department.name} doctors` : mode === 'doctors' ? 'Doctor rankings' : 'Department rankings'}</Text>
-                  <Text style={s.sectionSubtitle}>{department ? 'Ranked by billed revenue' : mode === 'doctors' ? 'Across all departments' : 'Tap a department to see its doctors'}</Text>
+                  <Text style={s.sectionTitle}>{department ? `${department.name} doctors` : effectiveGroupMode === 'doctors' ? 'Doctor rankings' : 'Department rankings'}</Text>
+                  <Text style={s.sectionSubtitle}>{department ? 'Ranked by billed revenue' : effectiveGroupMode === 'doctors' ? 'Across all departments' : doctorFinance ? 'Tap a department to see its doctors' : 'Ranked by billed revenue'}</Text>
                 </View>
                 <View style={s.countPill}><Text style={s.countText}>{groups.length}</Text></View>
               </View>
 
-              {busy ? <Card><View style={s.empty}><Ionicons name="hourglass-outline" size={22} color={colors.muted} /><Text style={s.emptyText}>Loading rankings…</Text></View></Card> : groups.length ? (
+              {busy ? <Loading text="Loading rankings…" /> : groups.length ? (
                 <Card style={s.rankCard}>
-                  {groups.map((row, index) => <RankingRow key={`${row.key}:${index}`} row={row} rank={index + 1} showDepartment={mode === 'doctors' && !department} onPress={mode === 'departments' && !department ? () => setDepartment({ id: row.key, name: row.label }) : undefined} />)}
+                  {groups.map((row, index) => <RankingRow key={`${row.key}:${index}`} row={row} rank={index + 1} showDepartment={effectiveGroupMode === 'doctors' && !department} onPress={doctorFinance && effectiveGroupMode === 'departments' && !department && row.key ? () => setDepartment({ id: row.key, name: row.label }) : undefined} />)}
                 </Card>
               ) : (
                 <Card><View style={s.empty}><Ionicons name="bar-chart-outline" size={24} color={colors.muted} /><Text style={s.emptyTitle}>{busy ? 'Loading rankings…' : 'No revenue for this period'}</Text><Text style={s.emptyText}>Try another period or branch.</Text></View></Card>
@@ -172,7 +191,21 @@ export default function LeaderboardScreen() {
   );
 }
 
-function ModeButton({ title, icon, selected, onPress }: { title: string; icon: 'people-outline' | 'business-outline'; selected: boolean; onPress: () => void }) {
+function PeriodNav({ periodName, canGoBack, offset, onBack, onNext }: { periodName: string; canGoBack: boolean; offset: number; onBack: () => void; onNext: () => void }) {
+  return (
+    <View style={s.periodNav}>
+      <Pressable disabled={!canGoBack} onPress={onBack} accessibilityRole="button" accessibilityLabel="Previous period" style={[s.arrow, !canGoBack && s.disabled]}>
+        <Ionicons name="chevron-back" size={19} color={colors.label} />
+      </Pressable>
+      <Text style={s.periodLabel}>{periodName || 'Loading…'}</Text>
+      <Pressable disabled={offset >= 0} onPress={onNext} accessibilityRole="button" accessibilityLabel="Next period" style={[s.arrow, offset >= 0 && s.disabled]}>
+        <Ionicons name="chevron-forward" size={19} color={colors.label} />
+      </Pressable>
+    </View>
+  );
+}
+
+function ModeButton({ title, icon, selected, onPress }: { title: string; icon: 'people-outline' | 'business-outline' | 'trophy-outline' | 'grid-outline'; selected: boolean; onPress: () => void }) {
   return <Pressable onPress={onPress} accessibilityRole="tab" accessibilityState={{ selected }} style={[s.modeButton, selected && s.modeButtonSelected]}>
     <Ionicons name={icon} size={17} color={selected ? colors.brandText : colors.muted} />
     <Text style={[s.modeText, selected && s.modeTextSelected]}>{title}</Text>

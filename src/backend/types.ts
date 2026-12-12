@@ -172,6 +172,61 @@ export interface Figure {
   groups: GroupValue[] | null;
   sources: CollectionSources | null;
   compareSources: CollectionSources | null;
+  /** Billed only (detail screen): gross − discounts − cancelled = billed. Refunds are shown apart: they reduce Collected. */
+  parts: RevenueParts | null;
+  compareParts: RevenueParts | null;
+  /** Collected only (detail screen): by who took the money, and by shift. Each adds up to Collected. */
+  counters: (KeyedValue & { label: string })[] | null;
+  shifts: KeyedValue[] | null;
+}
+
+export interface RevenueParts {
+  gross: number;
+  discounts: number;
+  cancelled: number;
+  refunds: number;
+}
+
+export type BillPart = keyof RevenueParts;
+
+/** One ward over a period (MA-BED-02/03). Money in rupees. */
+export interface WardFigures {
+  ward: string;
+  bedDays: number;
+  /** null when the user may not see revenue (Management Level 2). */
+  ipNet: number | null;
+  /** Average revenue per occupied bed-day; null with no bed-days. */
+  arpob: number | null;
+  discharges: number;
+  averageStay: number | null;
+}
+
+export interface WardsReport {
+  from: string;
+  to: string;
+  refreshedAt: string | null;
+  totals: WardFigures;
+  wards: WardFigures[];
+}
+
+/** A patient admitted now: advance held against the bill so far (MA-DUE-03). UHID only. */
+export interface InpatientAdvance {
+  id: string;
+  admissionNumber: string | null;
+  uhid: string;
+  departmentName: string | null;
+  ward: string | null;
+  admittedOn: string | null;
+  advanceHeld: number;
+  runningBill: number;
+  shortfall: number;
+  billAboveAdvance: boolean;
+}
+
+export interface InpatientAdvances {
+  asOf: string;
+  totals: { inpatients: number; advanceHeld: number; runningBill: number; aboveAdvance: number; shortfall: number };
+  rows: InpatientAdvance[];
 }
 
 export interface ManagementOverviewSummary {
@@ -182,6 +237,35 @@ export interface ManagementOverviewSummary {
   periodTo: string;
   compareFrom: string | null;
   compareTo: string | null;
+}
+
+/** One person on the Staff screen. No phone, ID, bank or pay details. */
+export interface StaffMember {
+  id: string;
+  code: string;
+  name: string;
+  designation: string | null;
+  type: string | null;
+  /** A doctor (User Master role, or an employee whose type or designation says so). */
+  doctor: boolean;
+}
+
+export interface StaffDepartment {
+  /** null for employees with no department. */
+  id: string | null;
+  name: string;
+  branchName: string | null;
+  /** How many of `staff` are doctors. */
+  doctors: number;
+  staff: StaffMember[];
+}
+
+export interface StaffDirectory {
+  updatedAt: string;
+  /** Everyone listed, doctors included. */
+  total: number;
+  doctors: number;
+  departments: StaffDepartment[];
 }
 
 export interface HomeTile {
@@ -237,6 +321,8 @@ export interface OpenDue {
 export interface FilterOptions {
   departments: { id: string; name: string; branchId: string | null }[];
   doctors: { id: string; name: string; departmentId: string | null }[];
+  /** May see money for one doctor (doctor-wise finance access). The API enforces it. */
+  doctorFinance: boolean;
 }
 
 export interface BranchAccess {
@@ -346,6 +432,7 @@ export interface BillLine {
 
 export interface BillsBehind {
   figure: 'billed' | 'collected';
+  part: BillPart | null;
   from: string;
   to: string;
   upTo: string | null;
@@ -365,6 +452,8 @@ export interface BillsQuery extends FigureScope {
   to?: string;
   sort: 'amount' | 'date';
   limit: number;
+  /** Billed only: the bills behind one line of the revenue breakdown. */
+  part?: BillPart;
 }
 
 /** Settings the hospital controls. null = the backend has no such setting. */
@@ -408,6 +497,8 @@ export interface BackendCapabilities {
   screenshotPolicy: boolean;
   /** Alerts inbox and per-user alert settings. */
   alerts: boolean;
+  /** The backend sends alerts to this phone's lock screen (it registers a push token). */
+  pushAlerts: boolean;
 }
 
 export interface Backend {
@@ -462,12 +553,22 @@ export interface Backend {
   getFigure(query: FigureQuery): Promise<Figure>;
   getManagementOverviewSummary(query: { period: PeriodType; offset: number; branchId: string | null }): Promise<ManagementOverviewSummary>;
   getBedsNow(branchId: string | null): Promise<BedsNow>;
+  /** Active staff by department, within the user's access (Level 2: own department). */
+  getStaff(branchId: string | null): Promise<StaffDirectory>;
   getOpenDues(query: FigureScope & { sort: 'amount' | 'age'; limit: number }): Promise<OpenDue[]>;
   getFilterOptions(branchId: string | null): Promise<FilterOptions>;
 
   getTargets(branchId: string | null): Promise<Targets>;
+  /** Pull-to-refresh: ask the server to bring today's figures up to date now. Older servers: a no-op. */
+  refreshNow(): Promise<void>;
   getBills(query: BillsQuery): Promise<BillsBehind>;
+  /** Bed-days, IP revenue, ARPOB and average stay by ward. */
+  getWards(query: FigureScope & ({ period: PeriodType; offset: number } | { from: string; to: string })): Promise<WardsReport>;
+  /** Patients admitted now: advances held against their bills so far. */
+  getInpatientAdvances(query: { branchId?: string | null; departmentId?: string | null; limit: number }): Promise<InpatientAdvances>;
   listAlerts(): Promise<AppAlert[]>;
+  /** Tells the backend where to push this user's alerts. Only for the phone's own signed-in session. */
+  registerPushDevice(input: { deviceId: string; platform: 'android' | 'ios'; token: string }): Promise<void>;
   listAlertRules(): Promise<AlertRules>;
   createAlertRule(rule: { kind: AlertRuleKind; ward: string | null; threshold: number; urgent: boolean }): Promise<AlertRule>;
   updateAlertRule(rule: Pick<AlertRule, 'id' | 'kind'>, patch: { threshold?: number; enabled?: boolean; urgent?: boolean }): Promise<AlertRule>;

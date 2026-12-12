@@ -1,17 +1,20 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import Constants from 'expo-constants';
 import { router } from 'expo-router';
-import { useState, type ReactNode } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Alert, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { DefaultRange, UserPreferences } from '@/backend/types';
 import { AlertSettings } from '@/components/insights/AlertSettings';
 import { DeviceList } from '@/components/insights/DeviceList';
-import { BellButton, BottomSheet, Initials, Notice, OptionRow, TabBar, type IconName } from '@/components/insights/ui';
+import { deviceId } from '@/device/identity';
+import { enablePushAlerts, pushStatus, type PushStatus } from '@/device/push';
+import { BellButton, BottomSheet, Initials, Loading, Notice, OptionRow, TabBar, type IconName } from '@/components/insights/ui';
 import { useInsights } from '@/insights/InsightsProvider';
 import { time12 } from '@/insights/periods';
 import { formatInr } from '@/lib/format';
+import { savePersonalChoice, screenshotState } from '@/security/screenshotPolicy';
 import { useSecurity } from '@/security/SecurityProvider';
 import { useSession } from '@/session/SessionProvider';
 import { colors, palette, radius } from '@/theme';
@@ -47,7 +50,16 @@ const TIME_TITLE: Record<TimeField, string> = {
 type Sheet = null | 'branch' | 'range' | 'about' | TimeField;
 
 export default function SettingsScreen() {
-  const { user, backend, signOut } = useSession();
+  const { user, backend, signOut, cacheOwner } = useSession();
+  const shots = useSyncExternalStore(screenshotState.subscribe, screenshotState.get);
+  const [search, setSearch] = useState('');
+  // Search: a setting shows when every word typed is in its name or what it is about.
+  const words = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const m = (...terms: string[]) => {
+    if (!words.length) return true;
+    const hay = terms.join(' ').toLowerCase();
+    return words.every((w) => hay.includes(w));
+  };
   const { biometric } = useSecurity();
   const { branches, prefs, prefsError, updatePrefs, canSee } = useInsights();
   const [sheet, setSheet] = useState<Sheet>(null);
@@ -62,12 +74,37 @@ export default function SettingsScreen() {
       { text: 'Sign out', style: 'destructive', onPress: () => void signOut('You have signed out.') },
     ]);
 
+  const push = useSyncExternalStore(pushStatus.subscribe, pushStatus.get);
+  const pushRow = pushRowFor(push);
+  const onPushRow = () => {
+    if (push.state === 'denied') void Linking.openSettings();
+    else if (push.state === 'error' || push.state === 'idle') void enablePushAlerts(async (token, platform) => backend.registerPushDevice({ deviceId: await deviceId(), platform, token }));
+  };
+
   const quietOn = !!(prefs?.quietHoursStart && prefs.quietHoursEnd);
   const sample = prefs?.discountAbove ?? 25000;
   const lockPreview = prefs?.showAmountsOnLockScreen
     ? `Discount on a bill · ${formatInr(Math.round(sample * 1.9))}. Above your ${formatInr(sample)} limit.`
     : 'A discount above your limit was given on a bill. Unlock to see the amount.';
   const version = Constants.expoConfig?.version ?? '';
+
+  const show = {
+    branch: m('default branch', 'opens on this branch'),
+    range: m('default period', 'range dates open a figure'),
+    summary: m('daily summary', 'notification billing collections patients beds time'),
+    push: backend.capabilities.pushAlerts && m('lock-screen alerts', 'push notifications phone'),
+    alerts: m('alerts limits urgent', 'occupancy ward beds opd emergency er', money ? 'discount refund cancellation bill dues outstanding collections target' : ''),
+    quiet: m('quiet hours', 'silent night do not disturb urgent'),
+    amounts: money && m('show amounts on the lock screen', 'privacy lock screen preview'),
+    screenshots: m('block screenshots', 'screen capture recording privacy security'),
+    unlock: m('unlock with fingerprint face biometric', 'pin security privacy'),
+    devices: backend.capabilities.deviceList && m('signed-in devices', 'phones sessions sign out security'),
+    about: m('about these figures', 'how each figure is worked out help'),
+    version: m('app version', 'about update'),
+    signOut: m('sign out', 'log out logout'),
+  };
+  const anyShown = Object.values(show).some(Boolean);
+  const hospitalBlocks = shots.hospital === true;
 
   return (
     <SafeAreaView style={st.screen} edges={['top']}>
@@ -91,19 +128,43 @@ export default function SettingsScreen() {
         </View>
 
         <View style={st.body}>
+          <View style={st.search}>
+            <Ionicons name="search" size={18} color={palette.ink400} />
+            <TextInput
+              value={search}
+              onChangeText={setSearch}
+              placeholder="Search settings"
+              placeholderTextColor={palette.ink400}
+              style={st.searchInput}
+              autoCorrect={false}
+              autoCapitalize="none"
+              returnKeyType="search"
+              accessibilityLabel="Search settings"
+            />
+            {search ? (
+              <Pressable onPress={() => setSearch('')} accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={10}>
+                <Ionicons name="close-circle" size={18} color={palette.ink400} />
+              </Pressable>
+            ) : null}
+          </View>
+          {!anyShown ? <Notice icon="search-outline" text={`No settings match “${search.trim()}”.`} /> : null}
           {prefsError ? <Notice icon="alert-circle-outline" text={prefsError} tone="danger" /> : null}
-          {!prefs && backend.capabilities.alerts ? <Notice icon="hourglass-outline" text="Loading your settings…" /> : null}
+          {!prefs && backend.capabilities.alerts ? <Loading text="Loading your settings…" /> : null}
 
           {prefs ? (
             <>
-              <Label>GENERAL</Label>
-              <Group>
-                <Item icon="business-outline" tint={palette.brand700} bg={palette.brand100} title="Default branch" sub="The app opens on this branch" value={defaultBranch} onPress={() => setSheet('branch')} />
-                <Item icon="calendar-outline" tint={palette.brand700} bg={palette.brand100} title="Default period" sub="Used when you open a figure" value={RANGES.find((r) => r.key === prefs.defaultRange)?.label} onPress={() => setSheet('range')} />
-              </Group>
+              {show.branch || show.range ? (
+                <>
+                  <Label>GENERAL</Label>
+                  <Group>
+                    {show.branch ? <Item icon="business-outline" tint={palette.brand700} bg={palette.brand100} title="Default branch" sub="The app opens on this branch" value={defaultBranch} onPress={() => setSheet('branch')} /> : null}
+                    {show.range ? <Item icon="calendar-outline" tint={palette.brand700} bg={palette.brand100} title="Default period" sub="Used when you open a figure" value={RANGES.find((r) => r.key === prefs.defaultRange)?.label} onPress={() => setSheet('range')} /> : null}
+                  </Group>
+                </>
+              ) : null}
 
-              <Label>DAILY SUMMARY</Label>
-              <Group>
+              {show.summary ? <Label>DAILY SUMMARY</Label> : null}
+              {show.summary ? <Group>
                 <Item
                   icon="document-text-outline"
                   tint={colors.info}
@@ -114,16 +175,25 @@ export default function SettingsScreen() {
                   onToggle={(v) => void updatePrefs({ dailySummaryEnabled: v })}
                 />
                 {prefs.dailySummaryEnabled ? <Item icon="time-outline" tint={colors.info} bg={colors.infoSoft} title="Time" value={time12(prefs.dailySummaryTime)} onPress={() => setSheet('dailySummaryTime')} /> : null}
-              </Group>
+              </Group> : null}
 
-              <Label>ALERTS</Label>
-              <Group>
-                <AlertSettings prefs={prefs} updatePrefs={updatePrefs} money={money} occupancy={canSee('occupancy')} />
-              </Group>
-              <Text style={st.hint}>Alerts marked Urgent reach you even in quiet hours. Every alert is also kept in Notifications.</Text>
+              {show.push || show.alerts ? <Label>ALERTS</Label> : null}
+              {show.push ? (
+                <Group>
+                  <Item icon="notifications-outline" tint={pushRow.tint} bg={pushRow.bg} title="Lock-screen alerts" sub={pushRow.sub} value={pushRow.action ? pushRow.action : undefined} onPress={pushRow.action ? onPushRow : undefined} />
+                </Group>
+              ) : null}
+              {show.alerts ? (
+                <>
+                  <Group>
+                    <AlertSettings prefs={prefs} updatePrefs={updatePrefs} money={money} occupancy={canSee('occupancy')} />
+                  </Group>
+                  <Text style={st.hint}>Alerts marked Urgent reach you even in quiet hours. Every alert is also kept in Notifications.</Text>
+                </>
+              ) : null}
 
-              <Label>QUIET HOURS</Label>
-              <Group>
+              {show.quiet ? <Label>QUIET HOURS</Label> : null}
+              {show.quiet ? <Group>
                 <Item
                   icon="moon-outline"
                   tint="#6d28d9"
@@ -140,35 +210,52 @@ export default function SettingsScreen() {
                     <Item title="Let urgent alerts through" sub="Only alerts you mark Urgent" on={prefs.quietHoursAllowUrgent} onToggle={(v) => void updatePrefs({ quietHoursAllowUrgent: v })} />
                   </>
                 ) : null}
-              </Group>
-              {quietOn ? <Text style={st.hint}>{`During quiet hours your phone stays silent${prefs.quietHoursAllowUrgent ? ', except for urgent alerts' : ''}. Held alerts arrive together at ${time12(prefs.quietHoursEnd!)}, and all of them stay in Notifications.`}</Text> : null}
+              </Group> : null}
+              {show.quiet && quietOn ? <Text style={st.hint}>{`During quiet hours your phone stays silent${prefs.quietHoursAllowUrgent ? ', except for urgent alerts' : ''}. Held alerts arrive together at ${time12(prefs.quietHoursEnd!)}, and all of them stay in Notifications.`}</Text> : null}
 
-              <Label>PRIVACY AND SECURITY</Label>
-              <Group>
-                {money ? (
-                  <>
-                    <Item
-                      icon="lock-closed-outline"
-                      tint={colors.label}
-                      bg={colors.subtle}
-                      title="Show amounts on the lock screen"
-                      sub="When off, alerts say what happened but not the figure"
-                      on={prefs.showAmountsOnLockScreen}
-                      onToggle={(v) => void updatePrefs({ showAmountsOnLockScreen: v })}
-                    />
-                    <View style={st.lock}>
-                      <Text style={st.lockLabel}>LOCK SCREEN PREVIEW</Text>
-                      <View style={st.lockCard}>
-                        <View style={st.row}>
-                          <Text style={st.lockApp}>{backend.displayName}</Text>
-                          <Text style={st.lockTime}>3:10 pm</Text>
-                        </View>
-                        <Text style={st.lockTitle}>Discount above your limit</Text>
-                        <Text style={st.lockText}>{lockPreview}</Text>
+            </>
+          ) : null}
+
+          {show.amounts || show.screenshots || show.unlock ? <Label>PRIVACY AND SECURITY</Label> : null}
+          {show.amounts || show.screenshots || show.unlock ? (
+            <Group>
+              {show.amounts && prefs ? (
+                <>
+                  <Item
+                    icon="lock-closed-outline"
+                    tint={colors.label}
+                    bg={colors.subtle}
+                    title="Show amounts on the lock screen"
+                    sub="When off, alerts say what happened but not the figure"
+                    on={prefs.showAmountsOnLockScreen}
+                    onToggle={(v) => void updatePrefs({ showAmountsOnLockScreen: v })}
+                  />
+                  <View style={st.lock}>
+                    <Text style={st.lockLabel}>LOCK SCREEN PREVIEW</Text>
+                    <View style={st.lockCard}>
+                      <View style={st.row}>
+                        <Text style={st.lockApp}>{backend.displayName}</Text>
+                        <Text style={st.lockTime}>3:10 pm</Text>
                       </View>
+                      <Text style={st.lockTitle}>Discount above your limit</Text>
+                      <Text style={st.lockText}>{lockPreview}</Text>
                     </View>
-                  </>
-                ) : null}
+                  </View>
+                </>
+              ) : null}
+              {show.screenshots ? (
+                <Item
+                  icon="camera-outline"
+                  tint={colors.label}
+                  bg={colors.subtle}
+                  title="Block screenshots"
+                  sub={hospitalBlocks ? 'Required by your hospital' : 'Screenshots and screen recordings of this app come out blank on this phone'}
+                  on={hospitalBlocks || shots.personal}
+                  disabled={hospitalBlocks || !cacheOwner}
+                  onToggle={(v) => cacheOwner && void savePersonalChoice(cacheOwner, v)}
+                />
+              ) : null}
+              {show.unlock ? (
                 <Item
                   icon="finger-print-outline"
                   tint={colors.label}
@@ -176,11 +263,11 @@ export default function SettingsScreen() {
                   title={biometric.available ? `Unlock with ${biometric.label}` : 'Unlock with fingerprint or face'}
                   sub={biometric.available ? 'Offered each time the app opens; your PIN always works' : 'Not set up on this phone. Your PIN unlocks the app.'}
                 />
-              </Group>
-            </>
+              ) : null}
+            </Group>
           ) : null}
 
-          {backend.capabilities.deviceList ? (
+          {show.devices ? (
             <>
               <Label>SIGNED-IN DEVICES</Label>
               <Group>
@@ -192,16 +279,18 @@ export default function SettingsScreen() {
             </>
           ) : null}
 
-          <Label>ABOUT</Label>
-          <Group>
-            <Item icon="information-circle-outline" tint={colors.label} bg={colors.subtle} title="About these figures" sub="How each figure is worked out" value="" onPress={() => setSheet('about')} />
-            <Item icon="apps-outline" tint={colors.label} bg={colors.subtle} title="App version" sub={version || 'Unknown'} />
-          </Group>
+          {show.about || show.version ? <Label>ABOUT</Label> : null}
+          {show.about || show.version ? (
+            <Group>
+              {show.about ? <Item icon="information-circle-outline" tint={colors.label} bg={colors.subtle} title="About these figures" sub="How each figure is worked out" value="" onPress={() => setSheet('about')} /> : null}
+              {show.version ? <Item icon="apps-outline" tint={colors.label} bg={colors.subtle} title="App version" sub={version || 'Unknown'} /> : null}
+            </Group>
+          ) : null}
 
-          <Pressable onPress={confirmSignOut} accessibilityRole="button" accessibilityLabel="Sign out" style={({ pressed }) => [st.signOut, pressed && { opacity: 0.7 }]}>
+          {show.signOut ? <Pressable onPress={confirmSignOut} accessibilityRole="button" accessibilityLabel="Sign out" style={({ pressed }) => [st.signOut, pressed && { opacity: 0.7 }]}>
             <Ionicons name="log-out-outline" size={18} color={colors.danger} />
             <Text style={st.signOutText}>Sign out</Text>
-          </Pressable>
+          </Pressable> : null}
         </View>
       </ScrollView>
       <TabBar current="settings" />
@@ -287,6 +376,21 @@ export default function SettingsScreen() {
   );
 }
 
+function pushRowFor(p: PushStatus): { sub: string; tint: string; bg: string; action: string | null } {
+  switch (p.state) {
+    case 'on':
+      return { sub: 'On for this phone', tint: colors.brandText, bg: colors.brandSoft, action: null };
+    case 'denied':
+      return { sub: 'Notifications are turned off for this app in the phone settings', tint: colors.danger, bg: colors.dangerSoft, action: 'Open settings' };
+    case 'unavailable':
+      return { sub: p.reason, tint: colors.muted, bg: colors.subtle, action: null };
+    case 'error':
+      return { sub: p.reason, tint: colors.danger, bg: colors.dangerSoft, action: 'Try again' };
+    default:
+      return { sub: 'Setting up…', tint: colors.muted, bg: colors.subtle, action: 'Turn on' };
+  }
+}
+
 function Label({ children }: { children: string }) {
   return <Text style={st.label}>{children}</Text>;
 }
@@ -305,6 +409,7 @@ function Item({
   onPress,
   on,
   onToggle,
+  disabled,
 }: {
   icon?: IconName;
   tint?: string;
@@ -315,6 +420,7 @@ function Item({
   onPress?: () => void;
   on?: boolean;
   onToggle?: (v: boolean) => void;
+  disabled?: boolean;
 }) {
   const inner = (
     <>
@@ -328,7 +434,7 @@ function Item({
         {sub ? <Text style={st.itemSub}>{sub}</Text> : null}
       </View>
       {onToggle ? (
-        <Switch value={!!on} onValueChange={onToggle} accessibilityLabel={title} trackColor={{ true: colors.brand, false: palette.ink300 }} thumbColor="#fff" />
+        <Switch value={!!on} onValueChange={onToggle} disabled={disabled} accessibilityLabel={title} trackColor={{ true: colors.brand, false: palette.ink300 }} thumbColor="#fff" />
       ) : value !== undefined ? (
         <View style={st.value}>
           {value ? <Text style={st.valueText}>{value}</Text> : null}
@@ -347,6 +453,8 @@ function Item({
 }
 
 const st = StyleSheet.create({
+  search: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 46, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, borderRadius: 13, paddingHorizontal: 12 },
+  searchInput: { flex: 1, color: colors.text, fontSize: 14.5, paddingVertical: 0 },
   screen: { flex: 1, backgroundColor: colors.brandDark },
   head: { backgroundColor: colors.brandDark, paddingHorizontal: 16, paddingTop: 8, paddingBottom: 18, gap: 14, borderBottomLeftRadius: 22, borderBottomRightRadius: 22 },
   row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },

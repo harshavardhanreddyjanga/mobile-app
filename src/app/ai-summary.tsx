@@ -6,6 +6,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import type { ManagementOverviewSummary, PeriodType } from '@/backend/types';
 import { Card, Notice, TabBar } from '@/components/insights/ui';
 import { useInsights } from '@/insights/InsightsProvider';
+import { summaryLines } from '@/insights/aiSummaryText';
 import { periodLabel } from '@/insights/periods';
 import { useSession } from '@/session/SessionProvider';
 import { colors, palette } from '@/theme';
@@ -87,7 +88,15 @@ export default function AiSummaryScreen() {
               <Ionicons name="sparkles-outline" size={20} color={colors.brandText} />
               <Text style={styles.summaryTitle}>Complete management overview</Text>
             </View>
-            <Text style={styles.summaryText}>{data.summary}</Text>
+            <View style={styles.summaryBody}>
+              {summaryLines(data.summary).map((line, i) =>
+                line.kind === 'heading' ? (
+                  <Text key={i} style={[styles.sectionHeading, i === 0 && styles.firstHeading]} accessibilityRole="header">{line.text}</Text>
+                ) : (
+                  <Text key={i} style={styles.summaryText}>{line.kind === 'bullet' ? `•  ${line.text}` : line.text}</Text>
+                ),
+              )}
+            </View>
             <Text style={styles.disclaimer}>AI-generated from aggregate figures for {range}. Verify important decisions against the source reports.</Text>
           </Card>
         ) : null}
@@ -114,5 +123,8 @@ const styles = StyleSheet.create({
   summaryHeading: { flexDirection: 'row', alignItems: 'center', gap: 9 },
   summaryTitle: { flex: 1, color: colors.text, fontSize: 16, fontWeight: '700' },
   summaryText: { color: colors.label, fontSize: 14.5, lineHeight: 23 },
+  summaryBody: { gap: 4 },
+  sectionHeading: { color: colors.text, fontSize: 15, fontWeight: '700', marginTop: 10 },
+  firstHeading: { marginTop: 0 },
   disclaimer: { color: colors.muted, fontSize: 11.5, lineHeight: 17, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 11 },
 });

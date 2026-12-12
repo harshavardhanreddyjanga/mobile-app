@@ -9,6 +9,7 @@ import { BackButton, Notice } from '@/components/insights/ui';
 import { alertIcon } from '@/insights/alertIcons';
 import { useInsights } from '@/insights/InsightsProvider';
 import { addDays, dateLabel, time12, todayIn } from '@/insights/periods';
+import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { colors, palette, radius } from '@/theme';
 
 /**
@@ -65,6 +66,8 @@ export default function NotificationsScreen() {
       active = false;
     };
   }, [refreshAlerts]);
+
+  usePeriodicRefresh(() => void load());
 
   const onRefresh = async () => {
     setRefreshing(true);

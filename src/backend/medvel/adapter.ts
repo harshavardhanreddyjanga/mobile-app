@@ -49,6 +49,11 @@ import {
   toAlertRules,
   toBillsBehind,
   toTargets,
+  toWardsReport,
+  toStaffDirectory,
+  toInpatientAdvances,
+  type MedvelWardsDto,
+  type MedvelInpatientAdvancesDto,
   ruleKindOut,
   ruleThresholdOut,
   type MedvelAlertDto,
@@ -116,6 +121,7 @@ export function createMedvelBackend({
       authenticatorEnrollment: true,
       screenshotPolicy: true,
       alerts: true,
+      pushAlerts: true,
     },
 
     async signIn(credentials, device, oneTimeCode) {
@@ -206,10 +212,15 @@ export function createMedvelBackend({
     },
 
     // MA-AUTH-06: the hospital's setting (GET /tenant-settings/management-app).
-    // This API version has no management-app security policy endpoint, so the
-    // supported default is to allow screenshots without making a failing call.
+    // An API without that route (404) has no setting: screenshots stay allowed.
     async getSecurityPolicy() {
-      return { blockScreenshots: null };
+      try {
+        const res = await http.request<{ blockScreenshots?: unknown }>('/tenant-settings/management-app');
+        return { blockScreenshots: typeof res.blockScreenshots === 'boolean' ? res.blockScreenshots : null };
+      } catch (e) {
+        if (e instanceof ApiError && e.kind === 'not_found') return { blockScreenshots: null };
+        throw e;
+      }
     },
 
     async getBranchAccess() {
@@ -238,6 +249,9 @@ export function createMedvelBackend({
         timeoutMs: 90_000,
       });
     },
+    async getStaff(branchId) {
+      return toStaffDirectory(await http.request<Parameters<typeof toStaffDirectory>[0]>('/management/insights/staff', { query: scopeQuery({ branchId }) }));
+    },
     async getBedsNow(branchId) {
       return toBedsNow(await http.request<MedvelBedsDto>('/management/insights/beds', { query: scopeQuery({ branchId }) }));
     },
@@ -250,11 +264,21 @@ export function createMedvelBackend({
     async getFilterOptions(branchId) {
       return toFilterOptions(await http.request('/management/insights/filters', { query: scopeQuery({ branchId }) }));
     },
+    async refreshNow() {
+      try {
+        await http.request('/management/insights/refresh', { method: 'POST' });
+      } catch (e) {
+        // An API without the route (404) or a refresh already running elsewhere: the next read still works.
+        if (e instanceof ApiError && (e.kind === 'not_found' || e.kind === 'rate_limited')) return;
+        throw e;
+      }
+    },
     async getTargets(branchId) {
       return toTargets(await http.request<MedvelTargetsDto>('/management/insights/targets', { query: scopeQuery({ branchId }) }));
     },
     async getBills(q) {
       const query: Record<string, string> = { ...scopeQuery(q), metric: q.figure, sort: q.sort, limit: String(q.limit) };
+      if (q.part) query.part = q.part;
       if (q.period) {
         query.period = q.period;
         query.offset = String(q.offset ?? 0);
@@ -264,17 +288,40 @@ export function createMedvelBackend({
       }
       return toBillsBehind(await http.request<MedvelBillsDto>('/management/insights/bills', { query }));
     },
+    async getWards(q) {
+      const query: Record<string, string> = scopeQuery(q);
+      if ('period' in q) {
+        query.period = q.period;
+        query.offset = String(q.offset);
+      } else {
+        query.from = q.from;
+        query.to = q.to;
+      }
+      return toWardsReport(await http.request<MedvelWardsDto>('/management/insights/wards', { query }));
+    },
+    async getInpatientAdvances(q) {
+      return toInpatientAdvances(
+        await http.request<MedvelInpatientAdvancesDto>('/management/insights/inpatient-advances', { query: { ...scopeQuery(q), limit: String(q.limit) } }),
+      );
+    },
 
     async listAlerts(): Promise<AppAlert[]> {
       return (await http.request<MedvelAlertDto[]>('/management/alerts', { query: { limit: '100' } })).map(toAppAlert);
+    },
+    async registerPushDevice(input) {
+      await http.request('/management/alerts/push-device', { method: 'PUT', body: input });
     },
     async markAlertRead(id) {
       await http.request(`/management/alerts/${encodeURIComponent(id)}/read`, { method: 'PATCH' });
     },
     async listAlertRules() {
-      // This Medvel API version has no custom alert-rule store. Built-in alert
-      // preferences remain available through /management/alerts/preferences.
-      return toAlertRules({});
+      try {
+        return toAlertRules(await http.request('/management/alerts/rules'));
+      } catch (e) {
+        // An API without added alerts (404): only the built-in alerts are offered.
+        if (e instanceof ApiError && e.kind === 'not_found') return toAlertRules({});
+        throw e;
+      }
     },
     async createAlertRule(r) {
       const row = toAlertRule(await http.request<MedvelAlertRuleDto>('/management/alerts/rules', {
