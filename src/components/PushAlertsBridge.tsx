@@ -3,7 +3,7 @@ import { router } from 'expo-router';
 import { useCallback, useEffect, useRef } from 'react';
 
 import { deviceId } from '@/device/identity';
-import { configureForegroundAlerts, enablePushAlerts, pushStatus, remotePushSupported } from '@/device/push';
+import { configureForegroundAlerts, enablePushAlerts, pushPlatform, pushStatus, remotePushSupported, type PushPlatform } from '@/device/push';
 import { useInsights } from '@/insights/InsightsProvider';
 import { useSession } from '@/session/SessionProvider';
 
@@ -47,7 +47,7 @@ export function PushAlertsBridge({ ready }: { ready: boolean }) {
     }
     if (status !== 'signed-in' || registeredFor.current === ownerKey) return;
     registeredFor.current = ownerKey;
-    const register = async (token: string, platform: 'android') => backend.registerPushDevice({ deviceId: await deviceId(), platform, token });
+    const register = async (token: string, platform: PushPlatform) => backend.registerPushDevice({ deviceId: await deviceId(), platform, token });
     void enablePushAlerts(register).then((s) => {
       // Try again at the next sign-in check if the server could not be told.
       if (s.state === 'error') registeredFor.current = '';
@@ -59,8 +59,9 @@ export function PushAlertsBridge({ ready }: { ready: boolean }) {
   useEffect(() => {
     if (!enabled || !ownerKey || !remotePushSupported) return;
     const sub = Notifications.addPushTokenListener((t) => {
-      if (typeof t.data === 'string' && t.data && pushStatus.get().state === 'on') {
-        void deviceId().then((id) => backend.registerPushDevice({ deviceId: id, platform: 'android', token: t.data as string }).catch(() => undefined));
+      const platform = pushPlatform();
+      if (platform && typeof t.data === 'string' && t.data && pushStatus.get().state === 'on') {
+        void deviceId().then((id) => backend.registerPushDevice({ deviceId: id, platform, token: t.data as string }).catch(() => undefined));
       }
     });
     return () => sub.remove();

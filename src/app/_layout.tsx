@@ -4,9 +4,12 @@ import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useSyncExternalStore } from 'react';
 import { Linking, Platform, StyleSheet, View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { connectivity } from '@/api/connectivity';
 import { LockScreen } from '@/components/LockScreen';
+import { OfflineBanner } from '@/components/OfflineBanner';
 import { PrivacyCover } from '@/components/PrivacyCover';
 import { PushAlertsBridge } from '@/components/PushAlertsBridge';
 import { StatusScreen } from '@/components/StatusScreen';
@@ -20,16 +23,18 @@ SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
 export default function RootLayout() {
   return (
-    <SafeAreaProvider>
-      <SessionProvider>
-        <SecurityProvider>
-          <InsightsProvider>
-            <StatusBar style="light" />
-            <Gate />
-          </InsightsProvider>
-        </SecurityProvider>
-      </SessionProvider>
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={styles.root}>
+      <SafeAreaProvider>
+        <SessionProvider>
+          <SecurityProvider>
+            <InsightsProvider>
+              <StatusBar style="light" />
+              <Gate />
+            </InsightsProvider>
+          </SecurityProvider>
+        </SessionProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 
@@ -76,7 +81,10 @@ function Gate() {
     (async () => {
       const [saved, personal] = await Promise.all([loadSavedPolicy(owner), loadPersonalChoice(owner)]);
       if (!active) return;
-      screenshotState.set({ hospital: saved?.blockScreenshots ?? null, personal });
+      screenshotState.set({
+        hospital: saved?.blockScreenshots ?? null,
+        personal,
+      });
       if (status !== 'signed-in') return;
       try {
         const policy = await backend.getSecurityPolicy();
@@ -94,18 +102,16 @@ function Gate() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backend, status, signedIn, ownerKey]);
 
-  const insecureUrl = insecureApiUrlProblem(API_URL, { isDev: __DEV__, allowHttp: Constants.expoConfig?.extra?.allowHttp === true });
+  const insecureUrl = insecureApiUrlProblem(API_URL, {
+    isDev: __DEV__,
+    allowHttp: Constants.expoConfig?.extra?.allowHttp === true,
+  });
 
   let overlay: React.ReactNode = null;
   if (insecureUrl) {
     overlay = <StatusScreen title="Secure server address needed" message={insecureUrl} />;
   } else if (!API_URL) {
-    overlay = (
-      <StatusScreen
-        title="Server address missing"
-        message="Set EXPO_PUBLIC_API_URL in .env to your server's API address, then restart the app. See README."
-      />
-    );
+    overlay = <StatusScreen title="Server address missing" message="Set EXPO_PUBLIC_API_URL in .env to your server's API address, then restart the app. See README." />;
   } else if (security.status !== 'unlocked') {
     overlay = <LockScreen />;
   } else if (status === 'idle' || status === 'checking') {
@@ -118,9 +124,24 @@ function Gate() {
         title="Update needed"
         message={`${session.checkError ?? 'This version of the app is no longer supported.'}${storeUrl ? '' : ' Install the latest version from your app store or your IT team.'}`}
         actions={[
-          ...(storeUrl ? [{ label: 'Update the app', onPress: () => void Linking.openURL(storeUrl).catch(() => undefined) }] : []),
-          { label: 'Try again', kind: 'secondary' as const, onPress: () => void session.checkSession() },
-          { label: 'Sign out', kind: 'secondary' as const, onPress: () => void session.signOut() },
+          ...(storeUrl
+            ? [
+                {
+                  label: 'Update the app',
+                  onPress: () => void Linking.openURL(storeUrl).catch(() => undefined),
+                },
+              ]
+            : []),
+          {
+            label: 'Try again',
+            kind: 'secondary' as const,
+            onPress: () => void session.checkSession(),
+          },
+          {
+            label: 'Sign out',
+            kind: 'secondary' as const,
+            onPress: () => void session.signOut(),
+          },
         ]}
       />
     );
@@ -131,20 +152,25 @@ function Gate() {
         message={session.checkError ?? undefined}
         actions={[
           { label: 'Try again', onPress: () => void session.checkSession() },
-          { label: 'Sign out', kind: 'secondary', onPress: () => void session.signOut() },
+          {
+            label: 'Sign out',
+            kind: 'secondary',
+            onPress: () => void session.signOut(),
+          },
         ]}
       />
     );
   }
 
   const covered = overlay !== null || !security.appActive;
+  // NFR-05: offline at launch (saved figures), or a request just failed to reach the server.
+  const online = useSyncExternalStore(connectivity.subscribe, connectivity.get);
+  const showOffline = signedIn && overlay === null && (status === 'offline' || !online);
 
   return (
     <View style={styles.root}>
-      <View
-        style={styles.root}
-        accessibilityElementsHidden={covered}
-        importantForAccessibility={covered ? 'no-hide-descendants' : 'auto'}>
+      {showOffline ? <OfflineBanner serverName={backend.displayName} onRetry={() => backend.refreshNow()} /> : null}
+      <View style={styles.root} accessibilityElementsHidden={covered} importantForAccessibility={covered ? 'no-hide-descendants' : 'auto'}>
         <Stack screenOptions={{ headerShown: false, animation: 'fade' }}>
           <Stack.Protected guard={signedIn}>
             <Stack.Screen name="index" />
@@ -157,6 +183,13 @@ function Gate() {
             <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="devices" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="manage-users" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="theatre" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="diagnostics" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="pharmacy" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="referrals" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="dues-ageing" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="targets" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="home-layout" options={{ animation: 'slide_from_right' }} />
           </Stack.Protected>
           <Stack.Protected guard={!signedIn}>
             <Stack.Screen name="login" />

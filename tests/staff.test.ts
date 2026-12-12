@@ -6,13 +6,14 @@ import { departmentKey, filterStaff, staffCount } from '../src/insights/staff';
 const dir: StaffDirectory = {
   updatedAt: '2026-12-12T05:00:00.000Z',
   total: 4,
+  doctors: 1,
   departments: [
-    { id: 'd1', name: 'Cardiology', branchName: 'Main', staff: [
-      { id: 'e1', code: 'EMP001', name: 'Dr. Meera Iyer', designation: 'Consultant', type: 'Permanent' },
-      { id: 'e2', code: 'EMP002', name: 'Arjun Das', designation: 'Staff Nurse', type: 'Contract' },
+    { id: 'd1', name: 'Cardiology', branchName: 'Main', doctors: 1, staff: [
+      { id: 'e1', code: 'EMP001', name: 'Dr. Meera Iyer', designation: 'Consultant', type: 'Permanent', doctor: true },
+      { id: 'e2', code: 'EMP002', name: 'Arjun Das', designation: 'Staff Nurse', type: 'Contract', doctor: false },
     ] },
-    { id: 'd2', name: 'Nursing Office', branchName: 'Main', staff: [{ id: 'e3', code: 'EMP003', name: 'Kavya Rao', designation: null, type: null }] },
-    { id: null, name: 'No department', branchName: null, staff: [{ id: 'e4', code: 'EMP004', name: 'Lata Menon', designation: 'Housekeeping', type: 'Contract' }] },
+    { id: 'd2', name: 'Nursing Office', branchName: 'Main', doctors: 0, staff: [{ id: 'e3', code: 'EMP003', name: 'Kavya Rao', designation: null, type: null, doctor: false }] },
+    { id: null, name: 'No department', branchName: null, doctors: 0, staff: [{ id: 'e4', code: 'EMP004', name: 'Lata Menon', designation: 'Housekeeping', type: 'Contract', doctor: false }] },
   ],
 };
 const names = (q: string, department: string | null = null) => filterStaff(dir, { department, query: q }).flatMap((d) => d.staff.map((p) => p.name));

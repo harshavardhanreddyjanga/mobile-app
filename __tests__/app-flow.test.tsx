@@ -14,8 +14,29 @@ import { Alert, AppState, Linking, Platform, type AppStateStatus } from 'react-n
 import { ExpoRoot } from 'expo-router';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { getMockContext } from 'expo-router/testing-library';
+import { createGestureController } from 'react-native-gesture-handler/jest-utils';
 
+import { connectivity } from '@/api/connectivity';
+import { forgetLayoutInMemory } from '@/insights/homeLayout';
 import { tokens } from '@/session/runtime';
+
+// expo-router/testing-library mocks Reanimated on import, and under Jest its fallback is an empty
+// object. Gesture handler (Arrange Home's drag) only needs a few hooks from it; the drag itself
+// runs on the JS thread, so no-ops are enough.
+{
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { Reanimated } = require('react-native-gesture-handler/src/handlers/gestures/reanimatedWrapper');
+  if (Reanimated) {
+    Object.assign(Reanimated, {
+      default: { createAnimatedComponent: (c: unknown) => c, ...Reanimated.default },
+      useComposedEventHandler: () => () => undefined,
+      useEvent: () => () => undefined,
+      useHandler: () => ({ doDependenciesDiffer: false, context: { lastUpdateEvent: undefined } }),
+      useSharedValue: (value: unknown) => ({ value }),
+      isSharedValue: () => false,
+    });
+  }
+}
 
 // ---------- native module fakes ----------
 const mockStore = new Map<string, string>();
@@ -31,8 +52,8 @@ jest.mock('expo-file-system', () => ({
   Paths: { document: 'doc://' },
   File: class {
     name: string;
-    constructor(_dir: string, name: string) {
-      this.name = name;
+    constructor(dir: string, name?: string) {
+      this.name = name ?? dir;
     }
     get exists() {
       return mockFiles.has(this.name);
@@ -46,10 +67,30 @@ jest.mock('expo-file-system', () => ({
     async text() {
       return mockFiles.get(this.name) ?? '';
     }
+    textSync() {
+      return mockFiles.get(this.name) ?? '';
+    }
     delete() {
       mockFiles.delete(this.name);
     }
   },
+}));
+
+// PDF sharing (MA-SH-01): the PDF is "made" in memory and handed to a fake share sheet.
+const mockPdf = { printed: [] as string[], shared: [] as { uri: string; opts: unknown }[], shareError: null as string | null, available: true };
+jest.mock('expo-print', () => ({
+  printToFileAsync: jest.fn(async ({ html }: { html: string }) => {
+    mockPdf.printed.push(html);
+    mockFiles.set('report.pdf', html);
+    return { uri: 'report.pdf', numberOfPages: 1 };
+  }),
+}));
+jest.mock('expo-sharing', () => ({
+  isAvailableAsync: jest.fn(async () => mockPdf.available),
+  shareAsync: jest.fn(async (uri: string, opts: unknown) => {
+    if (mockPdf.shareError) throw new Error(mockPdf.shareError);
+    mockPdf.shared.push({ uri, opts });
+  }),
 }));
 
 jest.mock('expo-crypto', () => {
@@ -129,7 +170,6 @@ jest.mock('expo-screen-capture', () => ({
 }));
 
 jest.mock('react-native-safe-area-context', () => require('react-native-safe-area-context/jest/mock').default);
-
 // jest-expo mocks every native module, ExpoGo included: run as a development build.
 jest.mock('expo', () => ({ ...jest.requireActual('expo'), isRunningInExpoGo: () => false }));
 
@@ -142,6 +182,8 @@ const mockPush = {
   asked: 0,
   tokenError: null as string | null,
   token: 'fcm-token-1',
+  /** iPhone authorization status (2 authorized, 3 provisional, 1 denied); null = not reported. */
+  iosStatus: null as number | null,
   channels: [] as string[],
   lastResponse: null as unknown,
   token$: new Set<MockListener>(),
@@ -157,7 +199,7 @@ jest.mock('expo-notifications', () => {
     AndroidImportance: { HIGH: 6, MAX: 7 },
     setNotificationHandler: jest.fn(),
     setNotificationChannelAsync: jest.fn(async (id: string) => void mockPush.channels.push(id)),
-    getPermissionsAsync: jest.fn(async () => ({ granted: mockPush.granted, canAskAgain: mockPush.canAskAgain, status: mockPush.granted ? 'granted' : 'denied' })),
+    getPermissionsAsync: jest.fn(async () => ({ granted: mockPush.granted, canAskAgain: mockPush.canAskAgain, status: mockPush.granted ? 'granted' : 'denied', ...(mockPush.iosStatus != null ? { ios: { status: mockPush.iosStatus } } : {}) })),
     requestPermissionsAsync: jest.fn(async () => {
       mockPush.asked++;
       if (mockPush.grantOnAsk) mockPush.granted = true;
@@ -237,6 +279,9 @@ const srv = {
   doctorFinance: true,
   /** false = an older API without POST /management/insights/refresh (404). */
   refreshRoute: true,
+  /** Revenue targets for the month (null = none set). */
+  monthTarget: true,
+  shareAuditStatus: 201,
   seq: 0,
   calls: [] as { method: string; path: string; auth?: string; version?: string; body?: Record<string, unknown>; query?: Record<string, string> }[],
 };
@@ -286,6 +331,8 @@ function resetServer() {
   srv.blockScreenshots = false;
   srv.dropRefreshReplies = 0;
   srv.refreshStatus = 200;
+  srv.monthTarget = true;
+  srv.shareAuditStatus = 201;
   srv.seq = 0;
   srv.calls = [];
 }
@@ -475,7 +522,7 @@ function handle(method: string, path: string, headers: Record<string, string>, b
       }
       // Like the API: only this phone's own signed-in session may register it.
       const s = srv.sessions.find((x) => x.id === a.sessionId);
-      if (!s || s.deviceId !== body.deviceId || body.platform !== 'android') return reply(403, { error: 'Push token device does not match the signed-in session' });
+      if (!s || s.deviceId !== body.deviceId || !['android', 'ios'].includes(String(body.platform))) return reply(403, { error: 'Push token device does not match the signed-in session' });
       srv.pushDevices.set(`${me.id}|${String(body.deviceId)}`, { userId: me.id, deviceId: String(body.deviceId), platform: String(body.platform), token: String(body.token) });
       return reply(200, { id: 'pd1', deviceId: body.deviceId, platform: body.platform, active: true });
     }
@@ -531,7 +578,94 @@ function handle(method: string, path: string, headers: Record<string, string>, b
         ],
       });
     }
-    if (path === '/management/insights/open-dues') return reply(200, []);
+    if (path === '/management/share-audit' && method === 'POST') {
+      if (srv.shareAuditStatus !== 201) return reply(srv.shareAuditStatus, { error: 'Could not record the share' });
+      return reply(201, { recorded: true, action: 'MANAGEMENT_SCREEN_SHARED_AS_PDF', ...body });
+    }
+    const services = (q: URLSearchParams) => ({ from: q.get('from') ?? '2026-12-10', to: q.get('to') ?? '2026-12-10', compareFrom: '2026-12-09', compareTo: '2026-12-09', upTo: NOW_TIME, refreshedAt: new Date(Date.now()).toISOString(), money: !me.departmentName });
+    const money = (v: number | null) => (me.departmentName ? null : v);
+    if (path === '/management/insights/theatre') {
+      return reply(200, {
+        ...services(query), scheduled: { value: 9, compareValue: 8 }, done: { value: 7, compareValue: 8 }, cancelled: { value: 2, compareValue: 0 },
+        cancelReasons: [{ reason: 'Patient not fit for surgery', count: 2 }],
+        cancellations: [{ bookingNumber: 'OTB-0042', surgeryAt: '2026-12-10T04:00:00.000Z', theatre: 'OT-1', reason: 'Patient not fit for surgery' }],
+        utilisation: query.get('branchId') || query.get('departmentId') ? null : [{ theatre: 'OT-1', bookedMinutes: 270, availableMinutes: 300, percent: 90 }],
+        utilisationNote: query.get('branchId') ? 'Theatres are shared between branches: shown for the whole hospital only.' : null,
+        revenuePaise: money(42_500_000), compareRevenuePaise: money(40_000_000),
+      });
+    }
+    if (path === '/management/insights/diagnostics') {
+      const part = (tests: number, median: number) => ({ tests: { value: tests, compareValue: tests - 3 }, orders: tests - 2, reported: tests - 4, pending: 2, medianTurnaroundMinutes: median, averageTurnaroundMinutes: median + 20, compareMedianTurnaroundMinutes: median + 15, withinStandardPercent: 82.5, ordersWithStandard: tests - 4, revenuePaise: money(tests * 50_000), compareRevenuePaise: money(null) });
+      return reply(200, { ...services(query), lab: part(64, 185), radiology: part(12, 95) });
+    }
+    if (path === '/management/insights/pharmacy') {
+      return reply(200, {
+        ...services(query),
+        sales: { opPaise: money(9_000_000), ipPaise: money(6_500_000), returnsPaise: money(500_000), netPaise: money(15_000_000), marginPaise: money(4_200_000), marginPercent: me.departmentName ? null : 28, compareNetPaise: money(13_000_000), compareMarginPaise: money(null), bills: 88, compareBills: 80 },
+        purchasePaise: money(20_000_000), comparePurchasePaise: money(null),
+        stock: { valuePaise: money(310_000_000), valueComplete: true, nearExpiryDays: 90, nearExpiryBatches: 3, expiredBatches: 1, outOfStockItems: 2, lowStockItems: 4 },
+        nearExpiry: [{ item: 'Amoxicillin 500 mg', batch: 'AMX-22', expiry: '2027-01-15', quantity: 40 }],
+        outOfStock: ['Insulin glargine', 'Pantoprazole 40 mg'],
+      });
+    }
+    if (path === '/management/insights/referrals') {
+      return reply(200, {
+        ...services(query), visits: { value: 100, compareValue: 90 },
+        sources: [{ key: 'WALK_IN', label: 'Walk-in', value: 60, compareValue: 55, share: 60 }, { key: 'DOCTOR', label: 'Referred by a doctor', value: 40, compareValue: 35, share: 40 }],
+        referringDoctors: [{ name: 'Dr. Suresh Nair', source: 'Referred by a doctor', visits: 12 }],
+      });
+    }
+    if (path === '/management/insights/dues-ageing') {
+      if (me.departmentName) return reply(403, { error: 'Revenue figures are outside your access', code: 'REVENUE_ACCESS_REQUIRED' });
+      const bk = (a: number[]) => ['0-30', '31-60', '61-90', '90+'].map((key, i) => ({ key, label: ['0–30 days', '31–60 days', '61–90 days', 'Over 90 days'][i], amountPaise: a[i], bills: a[i] ? i + 1 : 0 }));
+      const row = (a: number[]) => ({ totalPaise: a.reduce((n, x) => n + x, 0), bills: bk(a).reduce((n, b) => n + b.bills, 0), buckets: bk(a) });
+      return reply(200, {
+        date: '2026-12-10', asOf: null, refreshedAt: new Date(Date.now()).toISOString(),
+        buckets: [{ key: '0-30', label: '0–30 days', min: 0, max: 30 }, { key: '31-60', label: '31–60 days', min: 31, max: 60 }, { key: '61-90', label: '61–90 days', min: 61, max: 90 }, { key: '90+', label: 'Over 90 days', min: 91, max: null }],
+        total: row([1_000_000_000, 600_000_000, 400_000_000, 360_000_000]),
+        categories: [
+          { key: 'PATIENT', label: 'Patients', ...row([600_000_000, 100_000_000, 0, 60_000_000]) },
+          { key: 'INSURANCE_TPA', label: 'Insurance / TPA', ...row([400_000_000, 500_000_000, 400_000_000, 300_000_000]) },
+        ],
+        payers: [
+          { category: 'INSURANCE_TPA', categoryLabel: 'Insurance / TPA', payer: 'Star Health', ...row([400_000_000, 500_000_000, 400_000_000, 300_000_000]) },
+          { category: 'PATIENT', categoryLabel: 'Patients', payer: 'General', ...row([600_000_000, 100_000_000, 0, 60_000_000]) },
+        ],
+      });
+    }
+    if (path === '/management/insights/targets/month') {
+      if (me.departmentName) return reply(403, { error: 'Revenue figures are outside your access', code: 'REVENUE_ACCESS_REQUIRED' });
+      const off = Number(query.get('offset') ?? 0);
+      const line = (label: string, target: number, actual: number) => ({ label, targetPaise: target, actualPaise: actual, share: Math.round((actual * 1000) / target) / 1000 });
+      return reply(200, {
+        month: off === 0 ? '2026-12' : '2026-11', from: off === 0 ? '2026-12-01' : '2026-11-01', to: off === 0 ? '2026-12-31' : '2026-11-30', current: off === 0, daysInMonth: 31, daysElapsed: off === 0 ? 10 : 30,
+        expectedShare: off === 0 ? 10 / 31 : 1, refreshedAt: new Date(Date.now()).toISOString(), upTo: off === 0 ? NOW_TIME : null,
+        available: srv.monthTarget, reason: srv.monthTarget ? null : 'No revenue target is set for 2026-12.',
+        overall: srv.monthTarget ? line('Whole hospital', 5_000_000_000, 1_700_000_000) : null, actualPaise: 1_700_000_000,
+        departments: srv.monthTarget ? [line('Orthopaedics', 1_000_000_000, 200_000_000), line('Cardiology', 2_000_000_000, 900_000_000)] : [],
+        branches: srv.monthTarget && !query.get('branchId') ? [{ branchId: 'b1', ...line('Main branch', 3_000_000_000, 1_100_000_000) }, { branchId: 'b2', ...line('City branch', 2_000_000_000, 600_000_000) }] : [],
+        // Volumes are counts, not paise.
+        volumes: srv.monthTarget
+          ? [
+              {
+                metric: 'opd', label: 'OPD visits', overall: { label: 'Whole hospital', target: 3100, actual: 1200, share: 0.387 },
+                branches: [], departments: [{ departmentId: 'd1', label: 'Cardiology', target: 600, actual: 150, share: 0.25 }],
+              },
+              { metric: 'admissions', label: 'Admissions', overall: { label: 'Whole hospital', target: 310, actual: 80, share: 0.258 }, branches: [], departments: [] },
+              { metric: 'surgeries', label: 'Surgeries', overall: { label: 'Whole hospital', target: 100, actual: 40, share: 0.4 }, branches: [], departments: [] },
+            ]
+          : [],
+      });
+    }
+    if (path === '/management/insights/open-dues') {
+      const min = Number(query.get('minAgeDays') ?? 0);
+      const max = query.get('maxAgeDays') == null ? Infinity : Number(query.get('maxAgeDays'));
+      const rows = [
+        { invoiceId: 'i7', billNumber: 'IP-1007', uhid: 'UH-3007', payerCategory: 'INSURANCE_TPA', payer: 'Star Health', billDate: '2026-08-01', ageDays: 131, outstandingPaise: 300_000_000, billOutstandingPaise: 300_000_000 },
+        { invoiceId: 'i8', billNumber: 'OP-1008', uhid: 'UH-3008', payerCategory: 'PATIENT', payer: 'General', billDate: '2026-12-01', ageDays: 9, outstandingPaise: 600_000_000, billOutstandingPaise: 600_000_000 },
+      ].filter((r) => r.ageDays >= min && r.ageDays <= max && (!query.get('payerCategory') || r.payerCategory === query.get('payerCategory')) && (!query.get('payer') || r.payer === query.get('payer')));
+      return reply(200, rows);
+    }
     if (path === '/management/insights/staff') {
       if (srv.staffFail > 0) { srv.staffFail--; return reply(500, { error: 'Something went wrong' }); }
       const branch = query.get('branchId');
@@ -654,6 +788,8 @@ async function pullToRefresh(testID = 'home-scroll') {
 
 beforeEach(async () => {
   await tokens.clear(); // no access token carried over from the previous test's "process"
+  connectivity.reset();
+  forgetLayoutInMemory(); // a new "process": the layout comes from the (cleared) phone storage
   mockStore.clear();
   mockFiles.clear();
   mockBio.available = false;
@@ -664,7 +800,8 @@ beforeEach(async () => {
   mockBio.lastOptions = null;
   mockCapture.prevent = 0;
   mockCapture.allow = 0;
-  Object.assign(mockPush, { granted: true, canAskAgain: true, grantOnAsk: true, asked: 0, tokenError: null, token: 'fcm-token-1', channels: [], lastResponse: null });
+  Object.assign(mockPdf, { printed: [], shared: [], shareError: null, available: true });
+  Object.assign(mockPush, { granted: true, canAskAgain: true, grantOnAsk: true, asked: 0, tokenError: null, token: 'fcm-token-1', iosStatus: null, channels: [], lastResponse: null });
   mockPush.token$.clear();
   mockPush.received$.clear();
   mockPush.response$.clear();
@@ -811,11 +948,17 @@ test('a rate-limited refresh keeps the session: saved figures shown, no sign-out
   await screen.unmount();
 
   srv.refreshStatus = 429;
+  srv.calls = [];
   await launch();
   await enterPin('482915');
-  expect(await screen.findByText(/Showing figures saved at/, {}, { timeout: 4000 })).toBeTruthy();
+  expect(await screen.findByTestId('offline-banner', {}, { timeout: 4000 })).toBeTruthy();
   expect(refreshToken()).toBeTruthy();
   expect(calls('/auth/refresh')).toHaveLength(1); // 429 is not retried at once
+  // Offline, the Targets tile asks the server nothing (that would end offline mode) and says why it is empty.
+  expect(screen.getByLabelText(/^Targets this month\. Not available offline/)).toBeTruthy();
+  expect(screen.getByText('Targets appear when the server can be reached.')).toBeTruthy();
+  expect(calls('/management/insights/targets/month')).toHaveLength(0);
+  expect(screen.getByTestId('offline-banner')).toBeTruthy();
 });
 
 test('MA-AUTH-01: the API refusing the figures shows a permission message, never figures', async () => {
@@ -1009,15 +1152,51 @@ test('offline at launch: saved figures shown read-only with their time; reconnec
   srv.down = true;
   await launch();
   await enterPin('482915');
-  expect(await screen.findByText(/Showing figures saved at/, {}, { timeout: 4000 })).toBeTruthy();
+  // NFR-05: the no-internet strip sits at the top, above the screen; the figures say when they were saved.
+  expect(await screen.findByTestId('offline-banner', {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.getByText('No internet connection')).toBeTruthy();
+  expect(await screen.findByText(/^Saved at .* · offline$/)).toBeTruthy();
   expect(screen.getByLabelText(/^Billed today ₹18\.4 L/)).toBeTruthy();
   expect(screen.getByLabelText(/^Collected: ₹15\.1 L/)).toBeTruthy();
   expect(refreshToken()).toBeTruthy(); // not signed out for being offline
 
+  // Retry while still offline: the strip stays.
+  await fireEvent.press(screen.getByRole('button', { name: 'Retry' }));
+  expect(screen.getByTestId('offline-banner')).toBeTruthy();
+
   srv.down = false;
-  await fireEvent.press(screen.getAllByRole('button', { name: 'Retry' })[0]);
-  await waitFor(() => expect(screen.queryByText(/Showing figures saved at/)).toBeNull());
+  const homeLoads = calls('/management/insights/home').length;
+  await fireEvent.press(screen.getByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(screen.queryByTestId('offline-banner')).toBeNull());
   expect(calls('/auth/refresh').length).toBeGreaterThan(0);
+  // Back online: Home loads live figures by itself.
+  await waitFor(() => expect(calls('/management/insights/home').length).toBeGreaterThan(homeLoads));
+  expect(screen.queryByText(/· offline$/)).toBeNull();
+});
+
+test('NFR-05: losing the connection mid-session shows the strip on top; it goes and Home reloads when back', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  expect(await screen.findByLabelText(/^Billed today ₹18\.4 L/)).toBeTruthy();
+  expect(screen.queryByTestId('offline-banner')).toBeNull();
+
+  srv.down = true;
+  await pullToRefresh();
+  expect(await screen.findByTestId('offline-banner', {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.getByLabelText(/^Billed today ₹18\.4 L/)).toBeTruthy(); // the last figures stay
+
+  // It follows the user to other screens.
+  await openSettings();
+  expect(screen.getByTestId('offline-banner')).toBeTruthy();
+  await fireEvent.press(screen.getByRole('tab', { name: 'Home' }));
+  await screen.findByLabelText(/^Billed today ₹18\.4 L/);
+
+  srv.down = false;
+  const homeLoads = calls('/management/insights/home').length;
+  await fireEvent.press(screen.getByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(screen.queryByTestId('offline-banner')).toBeNull());
+  await waitFor(() => expect(calls('/management/insights/home').length).toBeGreaterThan(homeLoads));
 });
 
 test('offline at launch with nothing saved: a retry screen, no figures', async () => {
@@ -1123,13 +1302,13 @@ test('MA-AUTH-06: a hospital that blocks screenshots: applied when signed in, of
   mockCapture.prevent = 0;
   await launch();
   await enterPin('482915');
-  expect(await screen.findByText(/Showing figures saved at/, {}, { timeout: 4000 })).toBeTruthy();
+  expect(await screen.findByTestId('offline-banner', {}, { timeout: 4000 })).toBeTruthy();
   await waitFor(() => expect(mockCapture.prevent).toBeGreaterThan(0));
 
   // Signing out lifts it and forgets the setting.
   srv.down = false;
-  await fireEvent.press(screen.getAllByRole('button', { name: 'Retry' })[0]);
-  await waitFor(() => expect(screen.queryByText(/Showing figures saved at/)).toBeNull());
+  await fireEvent.press(screen.getByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(screen.queryByTestId('offline-banner')).toBeNull());
   mockCapture.allow = 0;
   await signOutInSettings();
   await screen.findByText('Welcome back', {}, { timeout: 4000 });
@@ -1806,15 +1985,6 @@ test('push: the server could not save it: Try again registers it', async () => {
   expect(srv.pushDevices.size).toBe(1);
 });
 
-test('push: iPhone: not registered (the server sends through Firebase), and Settings says so', async () => {
-  await launch();
-  await createPinAndReachLogin();
-  await signInNewDevice();
-  await openSettings();
-  expect(await screen.findByText(/not yet available on iPhone/)).toBeTruthy();
-  expect(pushPuts()).toHaveLength(0);
-});
-
 test('push: a new token from Firebase is sent to the server', async () => {
   onAndroid();
   await launch();
@@ -2021,4 +2191,353 @@ test('staff: nobody in Employee Master and no doctors', async () => {
   await openStaff();
   expect(await screen.findByText('No active staff or doctors for All branches.')).toBeTruthy();
   expect(screen.queryByLabelText('Search staff')).toBeNull();
+});
+
+// =====================================================================================
+// Phase 2: theatre, diagnostics, pharmacy, referrals, dues by age, targets, PDF, Home layout
+// =====================================================================================
+async function signedInHome(login = 'asha') {
+  if (login === 'newmd') srv.users.find((u) => u.login === 'newmd')!.totp = true;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice(login);
+}
+const lastQuery = (p: string) => calls(p).at(-1)?.query;
+
+test('MA-OT-01: Home opens Operation theatre: surgeries, cancellations with reasons, theatre use, OT revenue', async () => {
+  await signedInHome();
+  expect(await screen.findByText('Hospital services')).toBeTruthy();
+  await fireEvent.press(screen.getByLabelText(/^Operation theatre: .*\. Open$/));
+  expect(await screen.findByLabelText('Surgeries done: 7')).toBeTruthy();
+  expect(lastQuery('/management/insights/theatre')).toEqual({ compare: 'previous', period: 'day', offset: '0' });
+  expect(screen.getByLabelText('Scheduled: 9')).toBeTruthy();
+  expect(screen.getByLabelText(/^Cancelled: 2\. 22\.2% of bookings/)).toBeTruthy();
+  expect(screen.getByLabelText('OT revenue billed: ₹4.3 L')).toBeTruthy();
+  expect(screen.getAllByText('Patient not fit for surgery').length).toBeGreaterThan(0);
+  expect(screen.getByText('OTB-0042')).toBeTruthy();
+  expect(screen.getByText('90.0%')).toBeTruthy();
+  // Month, then last year.
+  await fireEvent.press(screen.getByRole('tab', { name: 'Month' }));
+  await waitFor(() => expect(lastQuery('/management/insights/theatre')).toEqual({ compare: 'previous', period: 'month', offset: '0' }));
+  await fireEvent.press(await screen.findByRole('radio', { name: 'Last year' }));
+  await waitFor(() => expect(lastQuery('/management/insights/theatre')).toEqual({ compare: 'last_year', period: 'month', offset: '0' }));
+  await fireEvent.press(screen.getByLabelText('Previous month'));
+  await waitFor(() => expect(lastQuery('/management/insights/theatre')).toMatchObject({ offset: '-1' }));
+});
+
+test('MA-OT-01: one branch: theatre use is explained, not shown', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Operation theatre: /));
+  await screen.findByLabelText('Surgeries done: 7');
+  await fireEvent.press(screen.getByLabelText('Branch: All branches. Change branch'));
+  await fireEvent.press(await screen.findByText('City branch'));
+  await waitFor(() => expect(lastQuery('/management/insights/theatre')).toMatchObject({ branchId: 'b2' }));
+  expect(await screen.findByText(/Theatres are shared between branches/)).toBeTruthy();
+});
+
+test('MA-DX-01: lab and radiology: tests, turnaround against the standard, pending, revenue', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Lab & radiology: /));
+  expect(await screen.findByLabelText('Lab tests done: 64')).toBeTruthy();
+  expect(screen.getByLabelText(/^Typical \(median\): 3 h 05 min\. 3 h 20 min before/)).toBeTruthy();
+  expect(screen.getByLabelText(/^Within standard time: 82\.5%/)).toBeTruthy();
+  expect(screen.getByLabelText('Report pending: 2')).toBeTruthy();
+  expect(screen.getByLabelText('Revenue billed: ₹32,000')).toBeTruthy();
+  await fireEvent.press(screen.getByRole('tab', { name: /^Radiology · 12/ }));
+  expect(await screen.findByLabelText('Radiology studies done: 12')).toBeTruthy();
+  expect(screen.getByLabelText(/^Typical \(median\): 1 h 35 min/)).toBeTruthy();
+});
+
+test('MA-PH-01: pharmacy: OP and IP sales, returns, margin, purchases, stock value, near expiry, out of stock', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Pharmacy: /));
+  expect(await screen.findByLabelText('Net sales: ₹1.5 L')).toBeTruthy();
+  expect(screen.getByLabelText('Out-patient: ₹90,000')).toBeTruthy();
+  expect(screen.getByLabelText('In-patient: ₹65,000')).toBeTruthy();
+  expect(screen.getByLabelText('Returns: ₹5,000')).toBeTruthy();
+  expect(screen.getByLabelText(/^Margin: ₹42,000\. 28\.0% of net sales/)).toBeTruthy();
+  expect(screen.getByLabelText('Purchases received: ₹2.0 L')).toBeTruthy();
+  expect(screen.getByLabelText('Stock value (at cost): ₹31.0 L')).toBeTruthy();
+  expect(screen.getByText('Amoxicillin 500 mg')).toBeTruthy();
+  expect(screen.getByText('Insulin glargine · Pantoprazole 40 mg')).toBeTruthy();
+});
+
+test('Level 2: services show counts and stock, never money; dues by age and targets are refused by the server', async () => {
+  await signedInHome('newmd');
+  await screen.findByLabelText(/^Pharmacy: /);
+  // Targets are revenue: no Targets tile, and it is never asked for.
+  expect(screen.queryByText('Targets this month')).toBeNull();
+  expect(calls('/management/insights/targets/month')).toHaveLength(0);
+  await fireEvent.press(screen.getByLabelText(/^Pharmacy: /));
+  expect(await screen.findByLabelText('Pharmacy bills: 88')).toBeTruthy();
+  expect(screen.queryByLabelText(/^Net sales/)).toBeNull();
+  expect(screen.queryByLabelText(/^Stock value/)).toBeNull();
+  expect(screen.getByLabelText('Out of stock: 2. medicines')).toBeTruthy();
+  expect(screen.queryByText(/₹/)).toBeNull();
+  await fireEvent.press(screen.getByLabelText('Back'));
+  await fireEvent.press(await screen.findByLabelText(/^Operation theatre: /));
+  expect(await screen.findByLabelText('Surgeries done: 7')).toBeTruthy();
+  expect(screen.queryByLabelText(/^OT revenue/)).toBeNull();
+  expect(screen.queryByText(/₹/)).toBeNull();
+});
+
+test('MA-DUE-04: Outstanding shows dues by age; the page splits by payer; an age or payer lists its bills', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Outstanding: /));
+  expect(await screen.findByText('DUES BY AGE')).toBeTruthy();
+  expect(screen.getByLabelText('Over 90 days: ₹36.0 L, 4 bills')).toBeTruthy();
+  expect(screen.getByText('15% of the money owed is over 90 days old.')).toBeTruthy();
+  await fireEvent.press(screen.getByRole('button', { name: 'See by payer: patients, insurance, corporate' }));
+  expect(await screen.findByText('Owed now · as of 10 Dec 2026')).toBeTruthy();
+  expect(lastQuery('/management/insights/dues-ageing')).toEqual({});
+  // An age lists its bills: the open-dues query carries the age range.
+  await fireEvent.press(screen.getByLabelText(/^Over 90 days: ₹36\.0 L, 4 bills\. Show the bills$/));
+  await waitFor(() => expect(lastQuery('/management/insights/open-dues')).toEqual({ sort: 'amount', limit: '100', minAgeDays: '91' }));
+  expect(await screen.findByText(/IP-1007/)).toBeTruthy();
+  expect(screen.queryByText(/OP-1008/)).toBeNull();
+  await fireEvent.press(screen.getByRole('button', { name: 'Done' }));
+  // Insurance only: the total and the buckets follow.
+  await fireEvent.press(screen.getByRole('tab', { name: 'Insurance / TPA' }));
+  expect(await screen.findByText('₹1.60 Cr')).toBeTruthy();
+  await fireEvent.press(screen.getByLabelText(/^0–30 days: ₹40\.0 L/));
+  await waitFor(() => expect(lastQuery('/management/insights/open-dues')).toEqual({ sort: 'amount', limit: '100', minAgeDays: '0', maxAgeDays: '30', payerCategory: 'INSURANCE_TPA' }));
+  await fireEvent.press(screen.getByRole('button', { name: 'Done' }));
+  // A payer lists its bills.
+  await fireEvent.press(screen.getByLabelText(/^Star Health: ₹1\.60 Cr, ₹30\.0 L\. Show the bills$/));
+  await waitFor(() => expect(lastQuery('/management/insights/open-dues')).toEqual({ sort: 'amount', limit: '100', payerCategory: 'INSURANCE_TPA', payer: 'Star Health' }));
+});
+
+test('MA-REV-06: Billed shows this month against target; the targets page lists departments, lowest first', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Billed today /));
+  const card = await screen.findByLabelText(/^This month against target: ₹1\.70 Cr of ₹5\.00 Cr\. Ahead of pace by/);
+  expect(lastQuery('/management/insights/targets/month')).toEqual({ offset: '0' });
+  await fireEvent.press(card);
+  expect(await screen.findByText('BILLED REVENUE')).toBeTruthy();
+  expect(screen.getByText('billed of ₹5.00 Cr target · Whole hospital')).toBeTruthy();
+  expect(screen.getByLabelText(/^Orthopaedics: ₹20\.0 L of ₹1\.00 Cr, 20%\. Behind pace by/)).toBeTruthy();
+  expect(screen.getByLabelText(/^Cardiology: ₹90\.0 L of ₹2\.00 Cr, 45%\. Ahead of pace by/)).toBeTruthy();
+  await fireEvent.press(screen.getByLabelText('Previous month'));
+  await waitFor(() => expect(lastQuery('/management/insights/targets/month')).toEqual({ offset: '-1' }));
+  expect(await screen.findByText('Nov 2026')).toBeTruthy();
+  expect((await screen.findAllByText(/^Missed by/)).length).toBeGreaterThan(0);
+});
+
+test('BE-06, MA-REV-06: Targets vs actual has its own tile on Home: billed and volumes; opens every target by branch and department', async () => {
+  await signedInHome();
+  const tile = await screen.findByLabelText(/^Targets this month\. Billed revenue: ₹1\.70 Cr of ₹5\.00 Cr, 34%, Ahead of pace by ₹\d.*\. OPD visits: 1,200 of 3,100, 39%, Ahead of pace by 200\. Admissions: 80 of 310, 26%, Behind pace by 20\. Open targets$/);
+  expect(screen.getByText('+1 more on the Targets screen')).toBeTruthy(); // surgeries
+  expect(screen.getByText('Targets this month')).toBeTruthy();
+  await fireEvent.press(tile);
+  // Billed by branch; volumes as counts, not rupees.
+  expect(await screen.findByText('BILLED REVENUE')).toBeTruthy();
+  expect(screen.getByLabelText(/^Main branch: ₹1\.10 Cr of ₹3\.00 Cr, 37%\./)).toBeTruthy();
+  expect(screen.getByLabelText(/^City branch: ₹60\.0 L of ₹2\.00 Cr, 30%\./)).toBeTruthy();
+  expect(screen.getByText('OPD VISITS')).toBeTruthy();
+  expect(screen.getByText('so far of 3,100 target · Whole hospital')).toBeTruthy();
+  expect(screen.getByLabelText(/^Cardiology: 150 of 600, 25%\. Behind pace by 44$/)).toBeTruthy();
+  expect(screen.getByText('SURGERIES')).toBeTruthy();
+  expect(screen.queryByText(/₹1,200|₹3,100/)).toBeNull();
+});
+
+test('BE-06: the Targets tile says when nothing is set, and can be hidden from Home', async () => {
+  srv.monthTarget = false;
+  await signedInHome();
+  expect(await screen.findByLabelText('Targets this month. No target is set for this month. Open targets')).toBeTruthy();
+  await fireEvent.press(screen.getByRole('button', { name: 'Arrange Home' }));
+  await fireEvent.press(await screen.findByLabelText('Show Targets this month'));
+  await fireEvent.press(screen.getByLabelText('Back'));
+  await screen.findByText('Hospital services');
+  expect(screen.queryByText('Targets this month')).toBeNull();
+  expect(screen.queryByLabelText(/^Targets this month\./)).toBeNull();
+});
+
+test('MA-REV-06: no target set: the page says so and still shows what was billed', async () => {
+  srv.monthTarget = false;
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Billed today /));
+  await fireEvent.press(await screen.findByLabelText('Revenue targets. Open'));
+  expect(await screen.findByText('No revenue target is set for 2026-12.')).toBeTruthy();
+  expect(screen.getByText('₹1.70 Cr')).toBeTruthy();
+});
+
+test('MA-VOL-04: OPD shows where patients come from; the page lists sources and referring doctors', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^OPD visits: /));
+  expect(await screen.findByText('WHERE PATIENTS COME FROM')).toBeTruthy();
+  expect(lastQuery('/management/insights/referrals')).toEqual({ compare: 'previous', period: 'day', offset: '0' });
+  await fireEvent.press(screen.getByRole('button', { name: 'All sources and referring doctors' }));
+  expect(await screen.findByLabelText('Patient visits: 100')).toBeTruthy();
+  expect(screen.getByText('Dr. Suresh Nair')).toBeTruthy();
+  expect(screen.getAllByText('Referred by a doctor').length).toBeGreaterThan(0);
+});
+
+test('MA-SH-01: share as PDF: recorded first, then the PDF with period, branch and as-of time; the file is deleted', async () => {
+  mockPdf.printed = [];
+  mockPdf.shared = [];
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Operation theatre: /));
+  await screen.findByLabelText('Surgeries done: 7');
+  await fireEvent.press(screen.getByLabelText('Share as PDF'));
+  await waitFor(() => expect(mockPdf.shared).toHaveLength(1));
+  const audit = calls('/management/share-audit');
+  expect(audit).toHaveLength(1);
+  expect(audit[0].body).toMatchObject({ screen: 'theatre', from: '2026-12-10', to: '2026-12-10', branchId: null });
+  expect(srv.calls.findIndex((c) => c.path === '/management/share-audit')).toBeGreaterThan(-1);
+  const html = mockPdf.printed[0];
+  expect(html).toContain('Operation theatre');
+  expect(html).toContain('Sunrise Hospital · All branches');
+  expect(html).toContain('Today · Thu 10 Dec');
+  expect(html).toMatch(/Figures as of \d+ \w+ \d{4}, \d\d:\d\d/);
+  expect(html).toContain('Shared by Asha Rao');
+  expect(mockPdf.shared[0].opts).toMatchObject({ mimeType: 'application/pdf' });
+  expect(mockFiles.has('report.pdf')).toBe(false);
+});
+
+test('MA-SH-01: no audit record, no PDF; a figure screen shares its own figures', async () => {
+  mockPdf.printed = [];
+  mockPdf.shared = [];
+  srv.shareAuditStatus = 500;
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Billed today /));
+  await screen.findByLabelText('Billed revenue: ₹18.4 L');
+  await fireEvent.press(screen.getByLabelText('Share as PDF'));
+  await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith('Could not share', expect.any(String)));
+  expect(mockPdf.printed).toHaveLength(0);
+  expect(mockPdf.shared).toHaveLength(0);
+  srv.shareAuditStatus = 201;
+  await fireEvent.press(screen.getByLabelText('Share as PDF'));
+  await waitFor(() => expect(mockPdf.shared).toHaveLength(1));
+  expect(calls('/management/share-audit').at(-1)!.body).toMatchObject({ screen: 'figure:billed' });
+  expect(mockPdf.printed[0]).toContain('By department');
+  expect(mockPdf.printed[0]).toContain('Cardiology');
+});
+
+test('MA-SH-01: when the hospital blocks screenshots, sharing is not offered', async () => {
+  srv.blockScreenshots = true;
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Pharmacy: /));
+  await screen.findByLabelText('Net sales: ₹1.5 L');
+  expect(screen.queryByLabelText('Share as PDF')).toBeNull();
+  await fireEvent.press(screen.getByLabelText('Back'));
+  await fireEvent.press(await screen.findByLabelText(/^Billed today /));
+  await screen.findByLabelText('Billed revenue: ₹18.4 L');
+  expect(screen.queryByLabelText('Share as PDF')).toBeNull();
+});
+
+/** Hold and drag something on Arrange Home by (dx, dy). */
+async function drag(testID: string, dx: number, dy: number) {
+  const g = createGestureController(testID);
+  await act(async () => {
+    g.begin({ translationX: 0, translationY: 0 });
+    g.activate({ translationX: 0, translationY: 0 });
+    g.update({ translationX: dx / 2, translationY: dy / 2 });
+    g.update({ translationX: dx, translationY: dy });
+    g.end({ translationX: dx, translationY: dy });
+  });
+}
+
+/** Where something sits on screen (jest has no layout pass). */
+async function place(testID: string, x: number, y: number, width: number, height: number) {
+  await act(async () => {
+    fireEvent(screen.getByTestId(`${testID}-box`), 'layout', { nativeEvent: { layout: { x, y, width, height } } });
+  });
+}
+
+const savedLayout = () => JSON.parse(mockFiles.get('home-layout.json') ?? '{}')['u1@t1'];
+
+test('MA-HOME-03: arrange Home shows the tiles; drag a section and a tile, hide some, kept on this phone, reset', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByRole('button', { name: 'Arrange Home' }));
+  // The tiles themselves are shown, in their sections.
+  expect(await screen.findByLabelText('Hospital services section, 5 of 5')).toBeTruthy();
+  expect(screen.getByLabelText('Targets vs actual tile, 1 of 1 in Targets this month')).toBeTruthy();
+  expect(screen.getByLabelText('Billed revenue tile, 1 of 3 in Revenue today')).toBeTruthy();
+  expect(screen.getByLabelText('Pharmacy tile, 3 of 3 in Hospital services')).toBeTruthy();
+
+  // Hide a section and a tile with the eye.
+  await fireEvent.press(screen.getByLabelText('Show Beds'));
+  await fireEvent.press(screen.getByLabelText('Show ER cases'));
+  expect(screen.getByLabelText('Beds section, 4 of 5, hidden')).toBeTruthy();
+  expect(screen.getByText('Hidden from Home')).toBeTruthy();
+
+  // Drag "Hospital services" from the bottom to the top.
+  for (const [i, sec] of ['revenue', 'targets', 'patients', 'beds', 'services'].entries()) await place(`drag-section-${sec}`, 0, i * 200, 360, 180);
+  await drag('drag-section-services', 0, -810);
+  expect(screen.getByLabelText('Hospital services section, 1 of 5')).toBeTruthy();
+  expect(screen.getByLabelText('Revenue today section, 2 of 5')).toBeTruthy();
+
+  // Drag the Outstanding tile onto the first place in its grid (two columns).
+  await place('drag-tile-billed', 0, 0, 160, 92);
+  await place('drag-tile-collected', 170, 0, 160, 92);
+  await place('drag-tile-outstanding', 0, 100, 160, 92);
+  await drag('drag-tile-outstanding', 10, -95);
+  expect(screen.getByLabelText('Outstanding dues tile, 1 of 3 in Revenue today')).toBeTruthy();
+  expect(screen.getByLabelText('Billed revenue tile, 2 of 3 in Revenue today')).toBeTruthy();
+
+  // A small move lands back where it started.
+  await drag('drag-tile-collected', 20, 10);
+  expect(screen.getByLabelText('Collections tile, 3 of 3 in Revenue today')).toBeTruthy();
+
+  // Screen readers move things with actions instead of dragging.
+  await act(async () => {
+    fireEvent(screen.getByLabelText('Patients section, 4 of 5'), 'accessibilityAction', { nativeEvent: { actionName: 'moveUp' } });
+  });
+  expect(screen.getByLabelText('Patients section, 3 of 5')).toBeTruthy();
+  await act(async () => {
+    fireEvent(screen.getByLabelText('Pharmacy tile, 3 of 3 in Hospital services'), 'accessibilityAction', { nativeEvent: { actionName: 'moveDown' } });
+  });
+  expect(screen.getByLabelText('Pharmacy tile, 3 of 3 in Hospital services')).toBeTruthy(); // already last
+
+  expect(savedLayout()).toMatchObject({
+    sections: ['services', 'revenue', 'patients', 'targets', 'beds'],
+    tiles: { revenue: ['outstanding', 'billed', 'collected'] },
+    hidden: ['beds', 'er'],
+  });
+
+  await fireEvent.press(screen.getByLabelText('Back'));
+  await screen.findByText('Hospital services');
+  expect(screen.queryByText('Beds')).toBeNull();
+  expect(screen.queryByLabelText(/^ER cases: /)).toBeNull();
+  const titles = screen.getAllByRole('header').map((h) => h.props.children);
+  expect(titles.indexOf('Hospital services')).toBeLessThan(titles.indexOf('Patients'));
+  expect(titles.indexOf('Revenue today')).toBeLessThan(titles.indexOf('Patients'));
+  expect(titles.indexOf('Patients')).toBeLessThan(titles.indexOf('Targets this month'));
+
+  // Back to the standard layout: nothing kept for this account.
+  await fireEvent.press(screen.getByRole('button', { name: 'Arrange Home' }));
+  await fireEvent.press(await screen.findByRole('button', { name: 'Back to the standard layout' }));
+  expect(screen.getByLabelText('Revenue today section, 1 of 5')).toBeTruthy();
+  await fireEvent.press(screen.getByLabelText('Back'));
+  expect(await screen.findByText('Beds')).toBeTruthy();
+  expect(mockFiles.get('home-layout.json')).not.toContain('"u1@t1"');
+});
+
+test('push: iPhone registers its Apple token with platform ios; Settings says it is on', async () => {
+  mockPush.token = 'apns-hex-token';
+  await signedInHome();
+  await waitFor(() => expect(pushPuts()).toHaveLength(1));
+  expect(pushPuts()[0].body).toMatchObject({ platform: 'ios', token: 'apns-hex-token' });
+  expect(mockPush.channels).toEqual([]); // channels are Android only
+  await openSettings();
+  expect(await screen.findByText('On for this phone')).toBeTruthy();
+});
+
+test('push: iPhone with provisional permission registers; Apple saying denied registers nothing', async () => {
+  mockPush.granted = false; // the root status lags on iPhone; Apple's own status decides
+  mockPush.grantOnAsk = false;
+  mockPush.iosStatus = 3;
+  await signedInHome();
+  await waitFor(() => expect(pushPuts()).toHaveLength(1));
+  expect(pushPuts()[0].body).toMatchObject({ platform: 'ios' });
+});
+
+test('push: iPhone denied: nothing registered, the inbox still works', async () => {
+  mockPush.granted = true;
+  mockPush.iosStatus = 1;
+  mockPush.canAskAgain = false;
+  await signedInHome();
+  await tick(50);
+  expect(pushPuts()).toHaveLength(0);
+  expect(screen.getByLabelText('Notifications, 1 unread')).toBeTruthy();
 });

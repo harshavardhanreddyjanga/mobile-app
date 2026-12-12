@@ -10,6 +10,7 @@ import { formatInr } from '@/lib/format';
 import { useInsights } from '@/insights/InsightsProvider';
 import { periodLabel, periodWords } from '@/insights/periods';
 import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
+import { useWide, wideBody } from '@/insights/useWide';
 import { useSession } from '@/session/SessionProvider';
 import { colors, palette } from '@/theme';
 
@@ -25,6 +26,7 @@ const OLDEST_OFFSET: Record<PeriodType, number> = { day: -400, week: -160, month
 const MEDALS = ['#f4bd35', '#a8b1be', '#c8824a'];
 
 export default function LeaderboardScreen() {
+  const wide = useWide();
   const { backend } = useSession();
   const ins = useInsights();
   const { branchId, branchName, canSee } = ins;
@@ -54,7 +56,7 @@ export default function LeaderboardScreen() {
   }, [branchId, ins]);
   const rankingsOn = hasRevenueAccess && view === 'rankings';
   const refreshPeriodically = useCallback(() => setReload((value) => value + 1), []);
-  usePeriodicRefresh(refreshPeriodically, rankingsOn);
+  usePeriodicRefresh(refreshPeriodically, rankingsOn, backend.refreshNow);
   const effectiveGroupMode = !doctorFinance ? 'departments' : department ? 'doctors' : mode;
   const requestKey = `${branchId ?? 'all'}:${effectiveGroupMode}:${department?.id ?? ''}:${period}:${offset}:${reload}`;
   useEffect(() => {
@@ -133,7 +135,7 @@ export default function LeaderboardScreen() {
           </View>
         </View>
 
-        <View style={s.body}>
+        <View style={[s.body, wide && wideBody]}>
           <View style={s.modeSwitch} accessibilityRole="tablist">
             <ModeButton title="Rankings" icon="trophy-outline" selected={view === 'rankings'} onPress={() => setView('rankings')} />
             <ModeButton title="Scorecards" icon="grid-outline" selected={view === 'scorecards'} onPress={() => setView('scorecards')} />

@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -9,10 +9,13 @@ import { ApiError, isTransient } from '@/api/client';
 import type { AppAlert, FigureKey, HomeTile } from '@/backend/types';
 import { clearSnapshotCache, loadSnapshot, saveSnapshot, type SavedHome } from '@/cache/snapshotCache';
 import { Ring } from '@/components/insights/charts';
+import { TargetsTile } from '@/components/insights/TargetsTile';
 import { BellButton, BranchPill, BranchSheet, ChangeChip, IconBadge, Loading, Notice, SectionHeader, TabBar, type IconName } from '@/components/insights/ui';
 import { Logo } from '@/components/Logo';
 import { alertIcon } from '@/insights/alertIcons';
-import { FIGURES, SMALL_TILES } from '@/insights/catalogue';
+import { FIGURES } from '@/insights/catalogue';
+import { isShown, useHomeLayout } from '@/insights/homeLayout';
+import { useWide, wideBody } from '@/insights/useWide';
 import { useInsights } from '@/insights/InsightsProvider';
 import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { changeOf, dayLabel, formatValue, weekdayName } from '@/insights/periods';
@@ -40,6 +43,8 @@ export default function HomeScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [branchSheet, setBranchSheet] = useState(false);
+  const [layout] = useHomeLayout(cacheOwner);
+  const wide = useWide();
   const ownerKey = cacheOwner ? `${cacheOwner.userId}@${cacheOwner.organizationId}` : '';
   const hiddenKey = hidden.join(',');
 
@@ -109,7 +114,15 @@ export default function HomeScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerKey, branchId]);
 
-  usePeriodicRefresh(() => { void fetchLive(() => true); }, status === 'signed-in');
+  usePeriodicRefresh(() => { void fetchLive(() => true); }, status === 'signed-in', backend.refreshNow);
+
+  // Offline at launch, then the server answered again (the banner's Retry, or any request): load live figures.
+  const prevStatus = useRef(status);
+  useEffect(() => {
+    if (prevStatus.current === 'offline' && status === 'signed-in') void fetchLive(() => true);
+    prevStatus.current = status;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
 
   // Pull down: ask the server to bring today's figures up to date first, then load them.
   const onRefresh = async () => {
@@ -153,7 +166,9 @@ export default function HomeScreen() {
             <Text style={st.sub}>{greetingFor(new Date())}</Text>
             <Text style={st.h1}>Today{today ? `, ${dayLabel(today)}` : ''}</Text>
             <Text style={st.sub}>
-              {home?.refreshedAt
+              {offline && shown
+                ? `Saved at ${timeOf(new Date(shown.savedAt).toISOString())} · offline`
+                : home?.refreshedAt
                 ? `Updated ${timeOf(home.refreshedAt)} · pull down to update`
                 : loading
                   ? 'Loading…'
@@ -175,43 +190,77 @@ export default function HomeScreen() {
           ) : null}
         </View>
 
-        <View style={[st.body, backend.capabilities.alerts && data ? { marginTop: -46 } : null]}>
+        <View style={[st.body, wide && wideBody, backend.capabilities.alerts && data ? { marginTop: -46 } : null]}>
           {backend.capabilities.alerts && data ? (
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={st.attnRow} style={{ marginHorizontal: -16 }}>
               {attention.length ? attention.map((a) => <AttentionCard key={a.id} alert={a} />) : <AllClear />}
             </ScrollView>
           ) : null}
 
-          {offline && shown ? (
-            <Notice
-              icon="cloud-offline-outline"
-              tone="warn"
-              text={`You're offline. Showing figures saved at ${timeOf(new Date(shown.savedAt).toISOString())}. They update when ${backend.displayName} can be reached.`}
-              onRetry={onRefresh}
-            />
-          ) : null}
-
           {home ? (
             <>
-              {anyMoney ? (
-                <>
-                  <SectionHeader title="Revenue today" note={vsText} />
-                  <MoneyTiles billed={tile('billed')} collected={tile('collected')} outstanding={tile('outstanding')} vsText={vsText} />
-                </>
-              ) : null}
-
-              <SectionHeader title="Patients" note={vsText} />
-              <View style={st.grid}>
-                <PairTile k="opd" t={tile('opd')} sub={opdSub(tile('opd'))} colorsFrom={['#0f766e', '#14b8a6']} />
-                <PairTile k="inpatients" t={tile('inpatients')} sub={`${fmtN(tile('admissions')?.value)} admitted · ${fmtN(tile('discharges')?.value)} discharged`} colorsFrom={['#4c1d95', '#7c3aed']} />
-                {SMALL_TILES.filter((k) => tile(k)).map((k) => (
-                  <SmallTile key={k} k={k} t={tile(k)!} />
-                ))}
-              </View>
-
-              <SectionHeader title="Beds" note={`Right now · ${ins.branchName}`} />
-              <BedsCard data={data!} />
-
+              {layout.sections.filter((sec) => isShown(layout, sec)).map((sec) => {
+                const keys = layout.tiles[sec].filter((k) => isShown(layout, k));
+                if (sec === 'revenue') {
+                  const money = keys.filter((k) => tile(k as FigureKey));
+                  return anyMoney && money.length ? (
+                    <View key={sec} style={st.section}>
+                      <SectionHeader title="Revenue today" note={vsText} />
+                      <MoneyTiles order={money as FigureKey[]} billed={tile('billed')} collected={tile('collected')} outstanding={tile('outstanding')} vsText={vsText} />
+                    </View>
+                  ) : null;
+                }
+                if (sec === 'patients') {
+                  const shownKeys = keys.filter((k) => tile(k as FigureKey));
+                  return shownKeys.length ? (
+                    <View key={sec} style={st.section}>
+                      <SectionHeader title="Patients" note={vsText} />
+                      <View style={st.grid}>
+                        {shownKeys.map((k) =>
+                          k === 'opd' ? (
+                            <PairTile key={k} k="opd" t={tile('opd')} sub={opdSub(tile('opd'))} colorsFrom={['#0f766e', '#14b8a6']} />
+                          ) : k === 'inpatients' ? (
+                            <PairTile key={k} k="inpatients" t={tile('inpatients')} sub={`${fmtN(tile('admissions')?.value)} admitted · ${fmtN(tile('discharges')?.value)} discharged`} colorsFrom={['#4c1d95', '#7c3aed']} />
+                          ) : (
+                            <SmallTile key={k} k={k as FigureKey} t={tile(k as FigureKey)!} />
+                          ),
+                        )}
+                      </View>
+                    </View>
+                  ) : null;
+                }
+                if (sec === 'targets') {
+                  // Revenue against target is money: not for users without it (Level 2).
+                  return keys.includes('targets') && canSee('billed') ? (
+                    <View key={sec} style={st.section}>
+                      <SectionHeader title="Targets this month" note="Tap for every target" />
+                      <TargetsTile branchId={branchId} reloadKey={home.refreshedAt ?? null} />
+                    </View>
+                  ) : null;
+                }
+                if (sec === 'beds') {
+                  return keys.includes('beds') ? (
+                    <View key={sec} style={st.section}>
+                      <SectionHeader title="Beds" note={`Right now · ${ins.branchName}`} />
+                      <BedsCard data={data!} />
+                    </View>
+                  ) : null;
+                }
+                return keys.length ? (
+                  <View key={sec} style={st.section}>
+                    <SectionHeader title="Hospital services" note="Open for the figures" />
+                    <View style={st.grid}>
+                      {keys.map((k) => (
+                        <ServiceTile key={k} k={k as ServiceKey} />
+                      ))}
+                    </View>
+                  </View>
+                ) : null;
+              })}
+              <Pressable onPress={() => router.push('/home-layout')} accessibilityRole="button" accessibilityLabel="Arrange Home" style={st.arrange}>
+                <Ionicons name="options-outline" size={15} color={colors.brandText} />
+                <Text style={st.arrangeText}>Arrange Home</Text>
+              </Pressable>
             </>
           ) : problem?.kind === 'denied' ? (
             <Notice icon="lock-closed-outline" text="Your account is not allowed to see the management figures. Ask your hospital administrator if you need them." />
@@ -300,13 +349,12 @@ function said(unit: HomeTile['unit'], cur: number | null, prev: number | null): 
   return c ? (c.flat ? ', no change' : `, ${c.up ? 'up' : 'down'} ${c.text}`) : '';
 }
 
-function MoneyTiles({ billed, collected, outstanding, vsText }: { billed: HomeTile | null; collected: HomeTile | null; outstanding: HomeTile | null; vsText: string }) {
+function MoneyTiles({ order, billed, collected, outstanding, vsText }: { order: FigureKey[]; billed: HomeTile | null; collected: HomeTile | null; outstanding: HomeTile | null; vsText: string }) {
   const paidNow = collected?.sources?.period ?? null;
   const share = billed?.value && paidNow != null ? Math.max(0, Math.min(1, paidNow / billed.value)) : null;
   const old = collected?.sources ? collected.sources.earlier_1_7 + collected.sources.earlier_8_30 + collected.sources.earlier_over_30 : null;
-  return (
-    <View style={st.grid}>
-      {billed ? (
+  const parts: Partial<Record<FigureKey, React.ReactNode>> = {
+    billed: billed ? (
         <Pressable onPress={() => open('billed')} accessibilityRole="button" accessibilityLabel={`Billed today ${formatValue('money', billed.value)}${said('money', billed.value, billed.compareValue)} ${vsText}. Open details`} style={st.full}>
           <LinearGradient colors={[palette.ink900, palette.brand900, palette.brand700]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={st.bigCard}>
             <View style={st.row}>
@@ -335,11 +383,11 @@ function MoneyTiles({ billed, collected, outstanding, vsText }: { billed: HomeTi
             ) : null}
           </LinearGradient>
         </Pressable>
-      ) : null}
-      {collected ? (
+    ) : null,
+    collected: collected ? (
         <WhiteTile k="collected" value={formatValue('money', collected.value)} spoken={said('money', collected.value, collected.compareValue)} sub={old != null ? `incl. ${formatInr(old)} old dues` : FIGURES.collected.homeSub} change={<ChangeChip unit="money" cur={collected.value} prev={collected.compareValue} />} />
-      ) : null}
-      {outstanding ? (
+    ) : null,
+    outstanding: outstanding ? (
         <WhiteTile
           k="outstanding"
           value={formatValue('money', outstanding.value)}
@@ -347,15 +395,16 @@ function MoneyTiles({ billed, collected, outstanding, vsText }: { billed: HomeTi
           sub="Change in a week · see the 20 largest"
           change={<ChangeChip unit="money" cur={outstanding.value} prev={outstanding.compareValue} upIsGood={false} />}
         />
-      ) : null}
-    </View>
-  );
+    ) : null,
+  };
+  return <View style={st.grid}>{order.map((k) => (parts[k] ? <Fragment key={k}>{parts[k]}</Fragment> : null))}</View>;
 }
 
 function WhiteTile({ k, value, spoken = '', sub, change }: { k: FigureKey; value: string; spoken?: string; sub: string; change: React.ReactNode }) {
   const f = FIGURES[k];
+  const wide = useWide();
   return (
-    <Pressable onPress={() => open(k)} accessibilityRole="button" accessibilityLabel={`${f.homeLabel}: ${value}${spoken}. Open details`} style={({ pressed }) => [st.tile, pressed && st.pressed]}>
+    <Pressable onPress={() => open(k)} accessibilityRole="button" accessibilityLabel={`${f.homeLabel}: ${value}${spoken}. Open details`} style={({ pressed }) => [st.tile, wide && st.third, pressed && st.pressed]}>
       <View style={st.row}>
         <IconBadge name={f.icon as IconName} color={f.tint} bg={f.tintBg} />
         {change}
@@ -372,10 +421,11 @@ function WhiteTile({ k, value, spoken = '', sub, change }: { k: FigureKey; value
 }
 
 function PairTile({ k, t, sub, colorsFrom }: { k: FigureKey; t: HomeTile | null; sub: string; colorsFrom: [string, string] }) {
+  const wide = useWide();
   if (!t) return null;
   const f = FIGURES[k];
   return (
-    <Pressable onPress={() => open(k)} accessibilityRole="button" accessibilityLabel={`${f.homeLabel}: ${formatValue(t.unit, t.value)}${said(t.unit, t.value, t.compareValue)}. ${sub}. Open details`} style={st.half}>
+    <Pressable onPress={() => open(k)} accessibilityRole="button" accessibilityLabel={`${f.homeLabel}: ${formatValue(t.unit, t.value)}${said(t.unit, t.value, t.compareValue)}. ${sub}. Open details`} style={[st.half, wide && st.third]}>
       <LinearGradient colors={colorsFrom} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={[st.bigCard, { minHeight: 150 }]}>
         <View style={st.row}>
           <IconBadge name={f.icon as IconName} color="#fff" bg="rgba(255,255,255,0.18)" />
@@ -399,6 +449,26 @@ function SmallTile({ k, t }: { k: FigureKey; t: HomeTile }) {
       sub={t.unavailable ?? f.homeSub}
       change={<ChangeChip unit={t.unit} cur={t.value} prev={t.compareValue} />}
     />
+  );
+}
+
+type ServiceKey = 'theatre' | 'diagnostics' | 'pharmacy';
+const SERVICES: Record<ServiceKey, { label: string; sub: string; icon: IconName; tint: string; bg: string }> = {
+  theatre: { label: 'Operation theatre', sub: 'Surgeries, cancellations, theatre use', icon: 'medkit-outline', tint: '#be123c', bg: '#ffe4e6' },
+  diagnostics: { label: 'Lab & radiology', sub: 'Tests, turnaround time, pending reports', icon: 'flask-outline', tint: '#1d4ed8', bg: '#dbeafe' },
+  pharmacy: { label: 'Pharmacy', sub: 'Sales, margin, stock, expiry', icon: 'bandage-outline', tint: '#7c3aed', bg: '#ede9fe' },
+};
+
+function ServiceTile({ k }: { k: ServiceKey }) {
+  const x = SERVICES[k];
+  return (
+    <Pressable onPress={() => router.push(`/${k}`)} accessibilityRole="button" accessibilityLabel={`${x.label}: ${x.sub}. Open`} style={({ pressed }) => [st.svc, pressed && st.pressed]}>
+      <IconBadge name={x.icon} color={x.tint} bg={x.bg} />
+      <Text style={[st.tileLabel, { color: x.tint, marginTop: 8 }]}>{x.label.toUpperCase()}</Text>
+      <Text style={st.tileSub} numberOfLines={2}>
+        {x.sub}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -485,5 +555,10 @@ const st = StyleSheet.create({
   bedsVal: { fontSize: 13, fontWeight: '700', color: colors.text },
   card: { backgroundColor: colors.card, borderRadius: 18, borderWidth: 1, borderColor: colors.border, padding: 16, gap: 6 },
   marker: { width: 2, height: 12, backgroundColor: palette.ink900, borderRadius: 1 },
+  section: { gap: 12 },
+  third: { flexBasis: '30%' },
+  svc: { flexGrow: 1, flexBasis: '30%', minWidth: 150, backgroundColor: colors.card, borderRadius: 20, borderWidth: 1, borderColor: colors.border, padding: 14, gap: 2 },
+  arrange: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 10 },
+  arrangeText: { color: colors.brandText, fontWeight: '600', fontSize: 13.5 },
   fine: { fontSize: 11.5, color: colors.faint, textAlign: 'center', lineHeight: 16, marginTop: 8 },
 });

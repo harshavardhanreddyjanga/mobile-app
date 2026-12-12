@@ -62,6 +62,8 @@ export interface ApiClientOptions {
   /** Shown for connection problems, e.g. "Could not reach the Medvel server." */
   serverName?: string;
   fetchImpl?: typeof fetch;
+  /** Told after every request whether the server answered at all (for the offline banner). */
+  onReachability?: (reachable: boolean) => void;
 }
 
 export interface RequestOptions {
@@ -137,10 +139,12 @@ export function createApiClient(opts: ApiClientOptions) {
         signal: controller.signal,
       });
     } catch {
+      opts.onReachability?.(false);
       throw timedOut ? new ApiError('timeout', messages.timeout) : new ApiError('network', messages.network);
     } finally {
       clearTimeout(timer);
     }
+    opts.onReachability?.(true);
 
     const text = await res.text().catch(() => '');
     let data: unknown = null;

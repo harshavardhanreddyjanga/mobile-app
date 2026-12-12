@@ -33,6 +33,7 @@ import {
   type DirectoryUser,
   type FigureKey,
   type ManagementOverviewSummary,
+  type ServicesQuery,
 } from '../types';
 import type { MedvelDeviceSessionDto, MedvelMobileAuthResponse, MedvelTotpSetupResponse, MedvelUserDto } from './dto';
 import {
@@ -52,6 +53,18 @@ import {
   toWardsReport,
   toStaffDirectory,
   toInpatientAdvances,
+  toTheatreReport,
+  toDiagnosticsReport,
+  toPharmacyReport,
+  toReferralsReport,
+  toAgeingReport,
+  toMonthTargets,
+  type MedvelTheatreDto,
+  type MedvelDiagnosticsDto,
+  type MedvelPharmacyDto,
+  type MedvelReferralsDto,
+  type MedvelAgeingDto,
+  type MedvelMonthTargetsDto,
   type MedvelWardsDto,
   type MedvelInpatientAdvancesDto,
   ruleKindOut,
@@ -256,10 +269,35 @@ export function createMedvelBackend({
       return toBedsNow(await http.request<MedvelBedsDto>('/management/insights/beds', { query: scopeQuery({ branchId }) }));
     },
     async getOpenDues(q) {
-      const rows = await http.request<MedvelOpenDueDto[]>('/management/insights/open-dues', {
-        query: { ...scopeQuery(q), sort: q.sort, limit: String(q.limit) },
-      });
+      const query: Record<string, string> = { ...scopeQuery(q), sort: q.sort, limit: String(q.limit) };
+      if (q.minAgeDays != null) query.minAgeDays = String(q.minAgeDays);
+      if (q.maxAgeDays != null) query.maxAgeDays = String(q.maxAgeDays);
+      if (q.payerCategory) query.payerCategory = q.payerCategory;
+      if (q.payer) query.payer = q.payer;
+      const rows = await http.request<MedvelOpenDueDto[]>('/management/insights/open-dues', { query });
       return rows.map(toOpenDue);
+    },
+    async getTheatre(q) {
+      return toTheatreReport(await http.request<MedvelTheatreDto>('/management/insights/theatre', { query: servicesQuery(q) }));
+    },
+    async getDiagnostics(q) {
+      return toDiagnosticsReport(await http.request<MedvelDiagnosticsDto>('/management/insights/diagnostics', { query: servicesQuery(q) }));
+    },
+    async getPharmacy(q) {
+      return toPharmacyReport(await http.request<MedvelPharmacyDto>('/management/insights/pharmacy', { query: servicesQuery(q) }));
+    },
+    async getReferrals(q) {
+      return toReferralsReport(await http.request<MedvelReferralsDto>('/management/insights/referrals', { query: servicesQuery(q) }));
+    },
+    async getDuesAgeing(q) {
+      const { branchId, departmentId } = scopeQuery(q);
+      return toAgeingReport(await http.request<MedvelAgeingDto>('/management/insights/dues-ageing', { query: { ...(branchId ? { branchId } : {}), ...(departmentId ? { departmentId } : {}) } }));
+    },
+    async getMonthTargets(q) {
+      return toMonthTargets(await http.request<MedvelMonthTargetsDto>('/management/insights/targets/month', { query: { ...scopeQuery({ branchId: q.branchId }), offset: String(Math.min(0, q.offset)) } }));
+    },
+    async recordShare(r) {
+      await http.request('/management/share-audit', { method: 'POST', body: { screen: r.screen, from: r.from, to: r.to, branchId: r.branchId, asOf: r.asOf } });
     },
     async getFilterOptions(branchId) {
       return toFilterOptions(await http.request('/management/insights/filters', { query: scopeQuery({ branchId }) }));
@@ -353,6 +391,22 @@ export function createMedvelBackend({
 }
 
 /** Branch, department and doctor as Medvel query parameters (unset ones left out). */
+/** Period (or dates), comparison and branch/department for the Phase 2 screens. */
+function servicesQuery(q: ServicesQuery): Record<string, string> {
+  const { branchId, departmentId } = scopeQuery(q);
+  const out: Record<string, string> = { compare: q.compare };
+  if (branchId) out.branchId = branchId;
+  if (departmentId) out.departmentId = departmentId;
+  if (q.period) {
+    out.period = q.period;
+    out.offset = String(q.offset ?? 0);
+  } else if (q.from && q.to) {
+    out.from = q.from;
+    out.to = q.to;
+  }
+  return out;
+}
+
 function scopeQuery(q: { branchId?: string | null; departmentId?: string | null; doctorId?: string | null }): Record<string, string> {
   const out: Record<string, string> = {};
   if (q.branchId) out.branchId = q.branchId;

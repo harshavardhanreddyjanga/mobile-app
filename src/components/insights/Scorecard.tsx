@@ -6,6 +6,7 @@ import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import type { Figure, FigureUnit, FilterOptions, PeriodType } from '@/backend/types';
 import { BottomSheet, Card, ChangeChip, Loading, Notice, OptionRow } from '@/components/insights/ui';
 import { useInsights } from '@/insights/InsightsProvider';
+import { useWide } from '@/insights/useWide';
 import { formatValue } from '@/insights/periods';
 import { buildScorecard, sortScorecard, type ScoreColumn, type ScoreRow, type SortDirection } from '@/insights/scorecard';
 import { useSession } from '@/session/SessionProvider';
@@ -37,6 +38,7 @@ export function Scorecard({ period, offset, onRange }: { period: PeriodType; off
   const { backend } = useSession();
   const ins = useInsights();
   const { branchId, canSee } = ins;
+  const wide = useWide();
   const [entity, setEntity] = useState<Entity>('departments');
   const [options, setOptions] = useState<FilterOptions | null>(null);
   const [dept, setDept] = useState<string | null>(null);
@@ -148,8 +150,9 @@ export function Scorecard({ period, offset, onRange }: { period: PeriodType; off
       ) : !shown.length ? (
         <Notice icon="bar-chart-outline" text={needle ? 'Nothing matches your search.' : 'No activity in this period.'} />
       ) : (
-        shown.map((row) => (
-          <Pressable key={row.key} onPress={() => openTrend(row)} disabled={!row.id} accessibilityRole="button" accessibilityLabel={`${row.label}. ${columns.map((c) => `${c.label} ${formatValue(c.unit, row.values[c.key]?.value)}`).join(', ')}. ${row.id ? 'Open trend' : ''}`} style={({ pressed }) => [pressed && { opacity: 0.75 }]}>
+        <View style={wide ? st.wideRows : st.rows}>
+        {shown.map((row) => (
+          <Pressable key={row.key} onPress={() => openTrend(row)} disabled={!row.id} accessibilityRole="button" accessibilityLabel={`${row.label}. ${columns.map((c) => `${c.label} ${formatValue(c.unit, row.values[c.key]?.value)}`).join(', ')}. ${row.id ? 'Open trend' : ''}`} style={({ pressed }) => [wide && st.wideRow, pressed && { opacity: 0.75 }]}>
             <Card style={{ gap: 10 }}>
               <View style={st.rowHead}>
                 <View style={{ flex: 1, minWidth: 0 }}>
@@ -165,7 +168,8 @@ export function Scorecard({ period, offset, onRange }: { period: PeriodType; off
               </View>
             </Card>
           </Pressable>
-        ))
+        ))}
+        </View>
       )}
 
       {current && !current.error ? (
@@ -212,6 +216,9 @@ function Cell({ label, unit, value, prev, upIsGood, sorted }: { label: string; u
 
 
 const st = StyleSheet.create({
+  rows: { gap: 12 },
+  wideRows: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
+  wideRow: { flexBasis: '48%', flexGrow: 1 },
   switch: { flexDirection: 'row', backgroundColor: colors.subtle, borderRadius: 14, padding: 4, gap: 4 },
   switchBtn: { flex: 1, minHeight: 42, borderRadius: 11, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
   switchOn: { backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border },

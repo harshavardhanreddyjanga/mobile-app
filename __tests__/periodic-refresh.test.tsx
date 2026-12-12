@@ -91,3 +91,21 @@ test('uses the latest refresh function (e.g. after the branch changed)', async (
   expect(first).not.toHaveBeenCalled();
   expect(second).toHaveBeenCalledTimes(1);
 });
+
+test('every 15 minutes the server is asked to update first, then the screen reloads, even if that ask fails', async () => {
+  const order: string[] = [];
+  const refresh = jest.fn(() => void order.push('reload'));
+  let fail = false;
+  const update = jest.fn(async () => {
+    order.push('update');
+    if (fail) throw new Error('offline');
+  });
+  await renderHook(() => usePeriodicRefresh(refresh, true, update));
+  await advance(14 * MIN);
+  expect(update).not.toHaveBeenCalled();
+  await advance(1 * MIN);
+  expect(order).toEqual(['update', 'reload']);
+  fail = true;
+  await advance(15 * MIN);
+  expect(order).toEqual(['update', 'reload', 'update', 'reload']);
+});

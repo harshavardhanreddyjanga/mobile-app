@@ -1,11 +1,11 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ApiError } from '@/api/client';
-import type { BillPart, BillsBehind, BillsQuery, CompareMode, Figure, FigureKey, FigureQuery, FilterOptions, GroupValue, InpatientAdvances, OpenDue, PeriodType, WardsReport } from '@/backend/types';
+import type { AgeingReport, BillPart, BillsBehind, BillsQuery, CompareMode, Figure, FigureKey, FigureQuery, FilterOptions, GroupValue, InpatientAdvances, MonthTargets, OpenDue, PeriodType, ReferralsReport, WardsReport } from '@/backend/types';
 import { CalendarRange } from '@/components/insights/CalendarRange';
 import { StackBar, TrendChart } from '@/components/insights/charts';
 import { BackButton, BottomSheet, Loading, BranchPill, BranchSheet, Card, CardLabel, ChangeChip, Initials, Notice, OptionRow, s as ui } from '@/components/insights/ui';
@@ -13,7 +13,11 @@ import { FIGURES, isFigureKey, keyLabel, shiftLabel } from '@/insights/catalogue
 import { useInsights } from '@/insights/InsightsProvider';
 import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { addDays, compareLabel, daysBetween, formatValue, partialNote, periodLabel, periodWords, todayIn } from '@/insights/periods';
+import { onPace, paceWords } from '@/insights/targetPace';
+import { useSharePdf } from '@/insights/sharePdf';
+import { useWide, wideBody } from '@/insights/useWide';
 import { formatInr } from '@/lib/format';
+import type { PdfSection } from '@/lib/pdfReport';
 import { useSession } from '@/session/SessionProvider';
 import { colors, palette } from '@/theme';
 
@@ -46,6 +50,9 @@ interface Extras {
   wards?: WardsReport | null;
   dues?: OpenDue[] | null;
   advances?: InpatientAdvances | null;
+  ageing?: AgeingReport | null;
+  targets?: MonthTargets | null;
+  referrals?: ReferralsReport | null;
 }
 
 const PERIOD_KEYS: readonly string[] = ['day', 'week', 'month', 'quarter', 'year'];
@@ -100,7 +107,7 @@ export default function FigureScreen() {
   const req = useRef(0);
   const allowed = canSee(key);
   const refreshPeriodically = useCallback(() => setReload((n) => n + 1), []);
-  usePeriodicRefresh(refreshPeriodically, allowed);
+  usePeriodicRefresh(refreshPeriodically, allowed, backend.refreshNow);
 
   // Department and doctor lists for the sheets (scoped by the backend).
   useEffect(() => {
@@ -165,7 +172,13 @@ export default function FigureScreen() {
           extraJobs.push(opt(backend.getOpenDues({ ...scope, sort: duesSort, limit: 20 })).then((dues) => ({ dues })));
           // Advances are held per admission, not per doctor.
           if (!docId) extraJobs.push(opt(backend.getInpatientAdvances({ branchId, departmentId: deptId, limit: 20 })).then((advances) => ({ advances })));
+          // Dues by age of bill (MA-DUE-04); ageing is not split by doctor.
+          if (!docId) extraJobs.push(opt(backend.getDuesAgeing({ branchId, departmentId: deptId })).then((ageing) => ({ ageing })));
         }
+        // This month against target (MA-REV-06), for the hospital or branch.
+        if (key === 'billed' && !deptId && !docId) extraJobs.push(opt(backend.getMonthTargets({ branchId, offset: 0 })).then((targets) => ({ targets })));
+        // Where patients come from (MA-VOL-04), same period and filters.
+        if (key === 'opd' && !docId) extraJobs.push(opt(backend.getReferrals({ branchId, departmentId: deptId, compare: compare === 'last_year' ? 'last_year' : 'previous', ...when })).then((referrals) => ({ referrals })));
         const [main, ...more] = await Promise.all([backend.getFigure(q(key, groupBy ? { groupBy } : {})), ...extraJobs]);
         if (id !== req.current) return;
         // An alert for a day the phone counts differently: show exactly that day.
@@ -197,6 +210,13 @@ export default function FigureScreen() {
   const canPrev = !custom && period !== null && offset > OLDEST_OFFSET[period];
   const words = periodWords(custom ? null : period, offset);
   const showDeptRows = !!fig?.groups && !deptId;
+  const sharer = useSharePdf();
+  const wide = useWide();
+  const onShare = () => {
+    if (!fig) return;
+    const filters = [deptName, docId ? doc?.name : null].filter(Boolean).join(' · ');
+    void sharer.share(`figure:${key}`, info.title, filters ? `${label} · ${filters}` : label, fig.from, fig.to, figurePdf(fig, extras, { title: info.totalLabel, compareText: compareLabel(compare, custom ? null : period, offset, fig.from, !!fig.upTo), note: fig.upTo ? partialNote(custom ? null : period, compare, fig.from, fig.to, fig.upTo) : undefined, doctorLabel: info.doctorLabel, byDoctor: !!deptId && !docId }));
+  };
 
   return (
     <SafeAreaView style={st.screen} edges={['top']}>
@@ -206,6 +226,11 @@ export default function FigureScreen() {
           <Text style={st.title} numberOfLines={1} accessibilityRole="header">
             {info.title}
           </Text>
+          {allowed && !sharer.blocked ? (
+            <Pressable onPress={onShare} disabled={!fig || !!fig.unavailable || sharer.busy} accessibilityRole="button" accessibilityLabel="Share as PDF" hitSlop={8} style={[st.shareBtn, (!fig || !!fig.unavailable || sharer.busy) && { opacity: 0.4 }]}>
+              <Ionicons name="share-outline" size={20} color="#fff" />
+            </Pressable>
+          ) : null}
           <BranchPill compact onPress={() => setSheet('branch')} />
         </View>
         {allowed ? (
@@ -260,7 +285,7 @@ export default function FigureScreen() {
       <ScrollView
         testID="figure-scroll"
         style={{ backgroundColor: colors.bg }}
-        contentContainerStyle={st.body}
+        contentContainerStyle={[st.body, wide && wideBody]}
         refreshControl={<RefreshControl refreshing={loading && !!fig} onRefresh={() => setReload((n) => n + 1)} tintColor={colors.brand} />}>
         {!allowed ? (
           <Notice icon="lock-closed-outline" text="Revenue, collections and dues aren't part of your access. A super admin can change this." />
@@ -334,6 +359,8 @@ export default function FigureScreen() {
                     />
                   ) : null}
                   {key === 'collected' ? <MoneyCard fig={fig} billed={extras.billed ?? null} words={words} onDues={() => setSheet('dues')} /> : null}
+                  {key === 'billed' && extras.targets ? <TargetCard data={extras.targets} /> : null}
+                  {key === 'opd' && extras.referrals ? <ReferralsCard data={extras.referrals} words={words} /> : null}
                   {key === 'opd' && extras.appointments ? <AppointmentsCard fig={extras.appointments} walkins={extras.walkins ?? null} opd={fig.total} words={words} /> : null}
                   {(key === 'inpatients' || key === 'occupancy') && extras.admissions ? <MovementCard extras={extras} words={words} money={canSee('billed')} /> : null}
 
@@ -398,6 +425,7 @@ export default function FigureScreen() {
                   ) : null}
                   {(key === 'inpatients' || key === 'occupancy' || key === 'averageStay') && extras.wards ? <WardsCard report={extras.wards} words={words} money={canSee('billed')} /> : null}
 
+                  {key === 'outstanding' && extras.ageing ? <AgeingCard data={extras.ageing} /> : null}
                   {key === 'outstanding' && extras.advances !== undefined ? <AdvancesCard data={extras.advances} /> : null}
                   {key === 'outstanding' ? (
                     <DuesCard
@@ -1056,7 +1084,137 @@ function DuesCard({ dues, total, sort, onSort, all, onAll }: { dues: OpenDue[] |
   );
 }
 
+/** The figure screen as PDF sections (MA-SH-01): the same figures the screen shows. */
+function figurePdf(fig: Figure, extras: Extras, o: { title: string; compareText: string; note?: string; doctorLabel: string; byDoctor: boolean }): PdfSection[] {
+  const v = (n: number | null | undefined) => formatValue(fig.unit, n);
+  const out: PdfSection[] = [
+    {
+      heading: o.title,
+      rows: [
+        [o.title, v(fig.total)],
+        [`Compared: ${o.compareText.replace(/^vs /, '')}`, v(fig.compareTotal)],
+      ],
+      note: o.note,
+    },
+  ];
+  const rows = (list: { label: string; value: number | null }[]) => list.map((g) => [g.label, v(g.value)]);
+  if (fig.groups?.length) out.push({ heading: o.byDoctor ? `By ${o.doctorLabel.toLowerCase()}` : 'By department', table: { head: ['', o.title], rows: rows(fig.groups) } });
+  if (fig.breakdown.length) out.push({ heading: 'Breakdown', table: { head: ['', o.title], rows: rows(fig.breakdown.map((b) => ({ label: keyLabel(b.key), value: b.value }))) } });
+  if (fig.counters?.length) out.push({ heading: 'By counter', table: { head: ['Counter', 'Collected'], rows: rows(fig.counters) } });
+  if (fig.shifts?.length) out.push({ heading: 'By shift', table: { head: ['Shift', 'Collected'], rows: rows(fig.shifts.map((x) => ({ label: shiftLabel(x.key), value: x.value }))) } });
+  if (extras.targets?.overall) {
+    const t = extras.targets.overall;
+    out.push({ heading: 'This month against target', rows: [[t.label, `${formatInr(t.actual)} of ${formatInr(t.target)}`], ['Pace', paceWords(t, extras.targets)]] });
+  }
+  if (extras.referrals?.sources.length) out.push({ heading: 'Where patients come from', table: { head: ['Source', 'Visits', 'Share'], rows: extras.referrals.sources.map((x) => [x.label, String(x.value), x.share == null ? '' : `${Math.round(x.share * 100)}%`]) } });
+  if (extras.ageing) {
+    const a = extras.ageing;
+    out.push({ heading: 'Dues by age of bill', table: { head: ['Age', 'Bills', 'Owed'], rows: a.buckets.map((b) => { const x = a.total.buckets.find((y) => y.key === b.key); return [b.label, String(x?.bills ?? 0), formatInr(x?.amount ?? 0)]; }) } });
+  }
+  if (extras.dues?.length) out.push({ heading: 'Largest dues now', table: { head: ['Bill', 'UHID', 'Payer', 'Age (days)', 'Due'], rows: extras.dues.map((d) => [d.billNumber, d.uhid, d.payer || keyLabel(d.payerCategory), String(d.ageDays), formatInr(d.amount)]) } });
+  return out;
+}
+
+const AGE_COLORS = ['#14b8a6', '#f59e0b', '#f97316', '#dc2626'];
+
+/** MA-DUE-04 inside Outstanding: how old the money owed is, with a way into the full page. */
+function AgeingCard({ data }: { data: AgeingReport }) {
+  const t = data.total;
+  const over90 = t.buckets.find((b) => b.key === '90+')?.amount ?? 0;
+  return (
+    <Card>
+      <CardLabel right="By age of bill">Dues by age</CardLabel>
+      {t.total > 0 ? <StackBar parts={data.buckets.map((b, i) => ({ value: t.buckets.find((x) => x.key === b.key)?.amount ?? 0, color: AGE_COLORS[i] }))} /> : null}
+      <View style={st.kpGrid}>
+        {data.buckets.map((b, i) => {
+          const v = t.buckets.find((x) => x.key === b.key);
+          return (
+            <View key={b.key} style={st.kp} accessible accessibilityLabel={`${b.label}: ${formatInr(v?.amount ?? 0)}, ${v?.bills ?? 0} bills`}>
+              <View style={[st.row, { justifyContent: 'flex-start', gap: 6 }]}>
+                <View style={[st.sw, { backgroundColor: AGE_COLORS[i] }]} />
+                <Text style={st.kpLabel}>{b.label}</Text>
+              </View>
+              <Text style={st.kpValue}>{formatInr(v?.amount ?? 0)}</Text>
+            </View>
+          );
+        })}
+      </View>
+      {t.total > 0 ? <Text style={st.note}>{`${Math.round((over90 / t.total) * 100)}% of the money owed is over 90 days old.`}</Text> : null}
+      <Pressable onPress={() => router.push('/dues-ageing')} accessibilityRole="button" accessibilityLabel="See by payer: patients, insurance, corporate" style={({ pressed }) => [st.inlineLink, pressed && { opacity: 0.7 }]}>
+        <Text style={st.inlineLinkText}>See by payer: patients, insurance, corporate</Text>
+        <Ionicons name="chevron-forward" size={16} color={colors.brandText} />
+      </Pressable>
+    </Card>
+  );
+}
+
+/** MA-REV-06 inside Billed revenue: this month against target. */
+function TargetCard({ data }: { data: MonthTargets }) {
+  const o = data.overall;
+  return (
+    <Pressable onPress={() => router.push('/targets')} accessibilityRole="button" accessibilityLabel={o ? `This month against target: ${formatInr(o.actual)} of ${formatInr(o.target)}. ${paceWords(o, data)}. Open targets` : 'Revenue targets. Open'} style={({ pressed }) => [pressed && { opacity: 0.8 }]}>
+      <Card>
+        <CardLabel right={o?.share != null ? `${Math.round(o.share * 100)}%` : undefined}>This month against target</CardLabel>
+        {o ? (
+          <>
+            <Text style={st.kpValue}>{`${formatInr(o.actual)} of ${formatInr(o.target)}`}</Text>
+            <View style={st.tTrack}>
+              <View style={[st.tFill, { width: `${(Math.min(1, Math.max(0, o.share ?? 0)) * 100).toFixed(1)}%`, backgroundColor: onPace(o, data) ? palette.brand600 : '#f97316' }]} />
+              {data.current && data.expectedShare < 1 ? <View style={[st.tPace, { left: `${(data.expectedShare * 100).toFixed(1)}%` }]} /> : null}
+            </View>
+            <Text style={[st.note, { color: onPace(o, data) ? colors.brandText : colors.warn, fontWeight: '600' }]}>{paceWords(o, data)}</Text>
+          </>
+        ) : (
+          <Text style={st.note}>{data.reason ?? 'No hospital target this month; see department targets.'}</Text>
+        )}
+        <View style={st.inlineLink}>
+          <Text style={st.inlineLinkText}>Targets by department</Text>
+          <Ionicons name="chevron-forward" size={16} color={colors.brandText} />
+        </View>
+      </Card>
+    </Pressable>
+  );
+}
+
+/** MA-VOL-04 inside OPD: the main referral sources, with a way into the full page. */
+function ReferralsCard({ data, words }: { data: ReferralsReport; words: string }) {
+  const top = data.sources.slice(0, 4);
+  return (
+    <Card>
+      <CardLabel right="Share">Where patients come from</CardLabel>
+      {top.length ? (
+        top.map((x) => (
+          <View key={x.key} style={st.brRow}>
+            <View style={st.brTop}>
+              <Text style={st.brName}>{x.label}</Text>
+              <Text style={st.brVal}>
+                {x.value.toLocaleString('en-IN')}
+                {x.share != null ? <Text style={st.brShare}>{`  ${Math.round(x.share * 100)}%`}</Text> : null}
+              </Text>
+            </View>
+            <View style={st.bar}>
+              <View style={[st.barFill, { width: `${Math.max(1, (x.share ?? 0) * 100)}%` }]} />
+            </View>
+          </View>
+        ))
+      ) : (
+        <Text style={st.note}>No visits {words}.</Text>
+      )}
+      <Pressable onPress={() => router.push('/referrals')} accessibilityRole="button" accessibilityLabel="All sources and referring doctors" style={({ pressed }) => [st.inlineLink, pressed && { opacity: 0.7 }]}>
+        <Text style={st.inlineLinkText}>All sources and referring doctors</Text>
+        <Ionicons name="chevron-forward" size={16} color={colors.brandText} />
+      </Pressable>
+    </Card>
+  );
+}
+
 const st = StyleSheet.create({
+  shareBtn: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.brandDarkRaised },
+  inlineLink: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: colors.subtle, minHeight: 40 },
+  inlineLinkText: { color: colors.brandText, fontSize: 14, fontWeight: '600', flex: 1 },
+  tTrack: { height: 10, borderRadius: 5, backgroundColor: colors.subtle, marginTop: 8 },
+  tFill: { height: '100%', borderRadius: 5 },
+  tPace: { position: 'absolute', top: -3, width: 2, height: 16, backgroundColor: palette.ink900, borderRadius: 1 },
   wardName: { flex: 1.6, color: colors.text, fontSize: 13 },
   wardNum: { flex: 1, textAlign: 'right', color: colors.text, fontSize: 13, fontVariant: ['tabular-nums'] },
   wardMoney: { flex: 1.3, textAlign: 'right', color: colors.text, fontSize: 13, fontWeight: '600', fontVariant: ['tabular-nums'] },
