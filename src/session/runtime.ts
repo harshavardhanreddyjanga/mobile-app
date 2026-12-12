@@ -16,7 +16,8 @@ export const sessionEvents: {
   onGrant: ((grant: SessionGrant) => void) | null;
   onSessionEnded: ((error: AuthError) => void) | null;
   onAuthenticated: (() => void) | null;
-} = { onGrant: null, onSessionEnded: null, onAuthenticated: null };
+  onUpgradeRequired: ((message: string) => void) | null;
+} = { onGrant: null, onSessionEnded: null, onAuthenticated: null, onUpgradeRequired: null };
 
 export const tokens = createTokenManager({
   store: {
@@ -24,7 +25,15 @@ export const tokens = createTokenManager({
     save: (t) => setSecure(KEYS.refreshToken, t),
     clear: () => deleteSecure(KEYS.refreshToken),
   },
-  refresh: async (rt) => backend.refresh(rt, await deviceIdentity()),
+  refresh: async (rt) => {
+    try {
+      return await backend.refresh(rt, await deviceIdentity());
+    } catch (e) {
+      // MA-AUTH-07: the server refused this app version while the session was in use.
+      if (e instanceof AuthError && e.code === 'unsupported_app_version') sessionEvents.onUpgradeRequired?.(e.message);
+      throw e;
+    }
+  },
   revoke: (rt) => backend.signOut(rt),
   onGrant: (g) => sessionEvents.onGrant?.(g),
   onSessionEnded: (e) => sessionEvents.onSessionEnded?.(e),
@@ -42,6 +51,7 @@ export const http = createApiClient({
     getAccessToken: () => tokens.getAccessToken(),
     refreshAccessToken: () => tokens.refreshAccessToken(),
     onAuthenticated: () => sessionEvents.onAuthenticated?.(),
+    onUpgradeRequired: (message) => sessionEvents.onUpgradeRequired?.(message),
   },
 });
 

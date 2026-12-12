@@ -7,9 +7,9 @@ import { KEYS, deleteSecure, getSecure, setSecure } from '@/security/secureStora
 export { decideScreenshots } from '@/lib/screenshotDecision';
 
 /**
- * MA-AUTH-06: blocking screenshots is a per-hospital setting read from the
- * backend. The app never blocks screenshots by itself: when the backend has
- * no such setting (Medvel today) or says they are allowed, they stay allowed.
+ * MA-AUTH-06: screenshots are blocked when the hospital's setting (read from
+ * the backend) says so, or when the user turns on "Block screenshots" for
+ * this phone. The app never blocks them by itself.
  * Hiding figures in the app switcher is separate and always on (PrivacyCover,
  * iOS app-switcher blur, Android recents opt-out in plugins/).
  */
@@ -49,4 +49,41 @@ export async function applyScreenshotDecision(decision: ScreenshotDecision): Pro
   } catch {
     // Not available on this platform; nothing to apply.
   }
+}
+
+/** What Settings shows: the hospital's setting (null = none) and the user's own choice. */
+export interface ScreenshotState {
+  hospital: boolean | null;
+  personal: boolean;
+}
+
+let state: ScreenshotState = { hospital: null, personal: false };
+const listeners = new Set<() => void>();
+export const screenshotState = {
+  get: () => state,
+  subscribe: (l: () => void) => {
+    listeners.add(l);
+    return () => void listeners.delete(l);
+  },
+  set: (patch: Partial<ScreenshotState>) => {
+    state = { ...state, ...patch };
+    listeners.forEach((l) => l());
+  },
+};
+
+/** The user's own choice for this account on this phone. */
+export async function loadPersonalChoice(owner: Owner): Promise<boolean> {
+  try {
+    const raw = await getSecure(KEYS.screenshotPersonal);
+    if (!raw) return false;
+    const saved = JSON.parse(raw) as Owner & { block: unknown };
+    return saved.userId === owner.userId && saved.organizationId === owner.organizationId && saved.block === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function savePersonalChoice(owner: Owner, block: boolean): Promise<void> {
+  screenshotState.set({ personal: block });
+  await setSecure(KEYS.screenshotPersonal, JSON.stringify({ ...owner, block })).catch(() => undefined);
 }

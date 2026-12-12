@@ -44,3 +44,7 @@ example
 
 # app config (copy from .env.example)
 .env
+
+# Firebase (push alerts): keep out of git
+google-services.json
+GoogleService-Info.plist

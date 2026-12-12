@@ -50,6 +50,8 @@ export interface AuthHooks {
   refreshAccessToken: () => Promise<string | null>;
   /** The server accepted a session token (so the session is live and the server reachable). */
   onAuthenticated?: () => void;
+  /** The server refused this app version mid-session (HTTP 426): the app must be updated. */
+  onUpgradeRequired?: (message: string) => void;
 }
 
 export interface ApiClientOptions {
@@ -174,13 +176,18 @@ export function createApiClient(opts: ApiClientOptions) {
     if (!token) throw new ApiError('unauthorized', messages.unauthorized, 401);
     let result: T;
     try {
-      result = await send<T>(path, ro, token);
+      try {
+        result = await send<T>(path, ro, token);
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.kind !== 'unauthorized' || !auth) throw e;
+        // The access token was rejected (expired early, revoked, ...): refresh once and retry.
+        const fresh = await auth.refreshAccessToken();
+        if (!fresh) throw new ApiError('unauthorized', messages.unauthorized, 401, e.code);
+        result = await send<T>(path, ro, fresh);
+      }
     } catch (e) {
-      if (!(e instanceof ApiError) || e.kind !== 'unauthorized' || !auth) throw e;
-      // The access token was rejected (expired early, revoked, ...): refresh once and retry.
-      const fresh = await auth.refreshAccessToken();
-      if (!fresh) throw new ApiError('unauthorized', messages.unauthorized, 401, e.code);
-      result = await send<T>(path, ro, fresh);
+      if (e instanceof ApiError && e.kind === 'upgrade_required') auth?.onUpgradeRequired?.(e.message);
+      throw e;
     }
     auth?.onAuthenticated?.();
     return result;

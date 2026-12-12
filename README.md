@@ -49,6 +49,19 @@ The app still works against an API without the hardening branch: it then checks 
 
 `ios/` and `android/` are generated. Native behaviour is configured in `app.json` and `plugins/`.
 
+### Lock-screen alerts (push)
+
+Alerts always appear in the app's Notifications screen. To also get them on the phone's lock screen (Android only):
+
+1. In the Firebase console, add an Android app with package `com.medvel.management` and download `google-services.json`.
+2. Put it in the project root (it is git-ignored), or for EAS builds upload it as a file environment variable named `GOOGLE_SERVICES_JSON`. `app.config.js` picks up either.
+3. Make a development build or an APK (above). **Expo Go cannot receive these alerts.**
+4. On the API, set `FCM_PROJECT_ID`, `FCM_SERVICE_ACCOUNT_EMAIL` and `FCM_SERVICE_ACCOUNT_PRIVATE_KEY` from a service account of the same Firebase project, and `MANAGEMENT_ALERT_JOB_SECRET`. The API checks for alerts every 5 minutes.
+
+After sign-in the app asks for notification permission and registers the phone. Settings → **Lock-screen alerts** shows whether this is on, and offers *Open settings* (permission refused) or *Try again* (registration failed). A signed-out phone gets no alerts. iPhone: not yet (Apple push would need APNs on the API).
+
+Figures on open screens refresh every 15 minutes while the app is in front, and on returning to the app after 15 minutes.
+
 ## How it behaves
 
 ### App lock (MA-AUTH-03) is separate from the account session

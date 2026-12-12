@@ -10,7 +10,7 @@
  *                      15-min access tokens, single-use rotating refresh tokens,
  *                      new-device authenticator codes, device revocation.
  */
-import { Alert, AppState, Linking, type AppStateStatus } from 'react-native';
+import { Alert, AppState, Linking, Platform, type AppStateStatus } from 'react-native';
 import { ExpoRoot } from 'expo-router';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { getMockContext } from 'expo-router/testing-library';
@@ -104,7 +104,7 @@ jest.mock('expo-crypto', () => {
 });
 
 jest.mock('expo-device', () => ({ deviceName: 'Test Pixel', manufacturer: 'Google', modelName: 'Pixel 8' }));
-jest.mock('expo-constants', () => ({ __esModule: true, default: { expoConfig: { version: '1.0.0' } } }));
+jest.mock('expo-constants', () => ({ __esModule: true, default: { expoConfig: { version: '1.0.0', android: { package: 'com.medvel.management' } } } }));
 
 const mockBio = { available: true, level: 3, types: [1] as number[], results: [] as { success: boolean; error?: string }[], calls: 0, lastOptions: null as null | Record<string, unknown> };
 jest.mock('expo-local-authentication', () => ({
@@ -129,6 +129,53 @@ jest.mock('expo-screen-capture', () => ({
 }));
 
 jest.mock('react-native-safe-area-context', () => require('react-native-safe-area-context/jest/mock').default);
+
+// jest-expo mocks every native module, ExpoGo included: run as a development build.
+jest.mock('expo', () => ({ ...jest.requireActual('expo'), isRunningInExpoGo: () => false }));
+
+// Push alerts (expo-notifications): permission, token and events under the test's control.
+type MockListener = (x: unknown) => void;
+const mockPush = {
+  granted: true,
+  canAskAgain: true,
+  grantOnAsk: true,
+  asked: 0,
+  tokenError: null as string | null,
+  token: 'fcm-token-1',
+  channels: [] as string[],
+  lastResponse: null as unknown,
+  token$: new Set<MockListener>(),
+  received$: new Set<MockListener>(),
+  response$: new Set<MockListener>(),
+};
+jest.mock('expo-notifications', () => {
+  const sub = (set: Set<MockListener>, l: MockListener) => {
+    set.add(l);
+    return { remove: () => set.delete(l) };
+  };
+  return {
+    AndroidImportance: { HIGH: 6, MAX: 7 },
+    setNotificationHandler: jest.fn(),
+    setNotificationChannelAsync: jest.fn(async (id: string) => void mockPush.channels.push(id)),
+    getPermissionsAsync: jest.fn(async () => ({ granted: mockPush.granted, canAskAgain: mockPush.canAskAgain, status: mockPush.granted ? 'granted' : 'denied' })),
+    requestPermissionsAsync: jest.fn(async () => {
+      mockPush.asked++;
+      if (mockPush.grantOnAsk) mockPush.granted = true;
+      else mockPush.canAskAgain = false;
+      return { granted: mockPush.granted, canAskAgain: mockPush.canAskAgain, status: mockPush.granted ? 'granted' : 'denied' };
+    }),
+    getDevicePushTokenAsync: jest.fn(async () => {
+      if (mockPush.tokenError) throw new Error(mockPush.tokenError);
+      return { type: 'android', data: mockPush.token };
+    }),
+    addPushTokenListener: (l: MockListener) => sub(mockPush.token$, l),
+    addNotificationReceivedListener: (l: MockListener) => sub(mockPush.received$, l),
+    addNotificationResponseReceivedListener: (l: MockListener) => sub(mockPush.response$, l),
+    getLastNotificationResponseAsync: jest.fn(async () => mockPush.lastResponse),
+    clearLastNotificationResponseAsync: jest.fn(async () => void (mockPush.lastResponse = null)),
+  };
+});
+const tapResponse = { actionIdentifier: 'expo.modules.notifications.actions.DEFAULT', notification: { request: { content: { data: { alertId: 'al1' } } } } };
 
 // ---------- clock and app state ----------
 const realNow = Date.now.bind(Date);
@@ -172,6 +219,12 @@ const srv = {
   insightsStatus: 200,
   alerts: [] as { id: string; type: string; title: string; lockScreenText: string; amountPaise: number | null; details: Record<string, unknown> | null; businessDate: string; readAt: string | null; createdAt: string; urgent?: boolean; notifyAfter?: string }[],
   prefs: {} as Record<string, unknown>,
+  pushDevices: new Map<string, { userId: string; deviceId: string; platform: string; token: string }>(),
+  pushFail: 0,
+  /** Fail this many staff list requests with a server error. */
+  staffFail: 0,
+  /** Active employees: department (and its branch) or none. */
+  staff: [] as { id: string; code: string; name: string; designation: string | null; type: string | null; doctor?: boolean; dept: { id: string; name: string; branchId: string; branchName: string } | null }[],
   rules: [] as { id: string; kind: string; ward: string | null; threshold: number; enabled: boolean; urgent: boolean }[],
   /** null = no revenue target set. */
   targetPaise: 5_580_000_000 as number | null,
@@ -180,6 +233,10 @@ const srv = {
   /** Process this many refreshes, then lose the reply (network drops). */
   dropRefreshReplies: 0,
   refreshStatus: 200,
+  /** The API's doctor-wise finance access for the signed-in user (filters.doctorFinance). */
+  doctorFinance: true,
+  /** false = an older API without POST /management/insights/refresh (404). */
+  refreshRoute: true,
   seq: 0,
   calls: [] as { method: string; path: string; auth?: string; version?: string; body?: Record<string, unknown>; query?: Record<string, string> }[],
 };
@@ -198,6 +255,8 @@ function resetServer() {
   srv.down = false;
   srv.minVersion = '1.0.0';
   srv.insightsStatus = 200;
+  srv.doctorFinance = true;
+  srv.refreshRoute = true;
   srv.alerts = [
     { id: 'al1', type: 'HIGH_BED_OCCUPANCY', title: 'High bed occupancy', lockScreenText: 'Bed occupancy is above your limit', amountPaise: null, details: { occupancyPercent: 91.6, thresholdPercent: 90 }, businessDate: '2026-12-10', readAt: null, createdAt: '2026-12-10T04:30:00.000Z' },
     { id: 'al2', type: 'DAILY_SUMMARY', title: 'Daily summary', lockScreenText: 'Your daily summary is ready', amountPaise: null, details: null, businessDate: '2026-12-09', readAt: '2026-12-09T16:00:00.000Z', createdAt: '2026-12-09T14:30:00.000Z' },
@@ -208,6 +267,21 @@ function resetServer() {
     collectionsBelowDailyTargetPercent: null, targetReachedEnabled: true, urgentAlerts: [], showAmountsOnLockScreen: false, quietHoursStart: null, quietHoursEnd: null, quietHoursAllowUrgent: true,
   };
   srv.rules = [];
+  srv.pushDevices = new Map();
+  srv.pushFail = 0;
+  srv.staffFail = 0;
+  const cardio = { id: 'd1', name: 'Cardiology', branchId: 'b1', branchName: 'Main branch' };
+  const ortho = { id: 'd2', name: 'Orthopaedics', branchId: 'b1', branchName: 'Main branch' };
+  const cityEr = { id: 'd3', name: 'Emergency', branchId: 'b2', branchName: 'City branch' };
+  srv.staff = [
+    { id: 'e1', code: 'EMP001', name: 'Dr. Meera Iyer', designation: 'Consultant', type: 'Permanent', doctor: true, dept: cardio },
+    // A doctor from User Master with no Employee Master record (the API lists them too).
+    { id: 'u-doc2', code: 'USS0000007', name: 'Dr. Ravi Shankar', designation: 'Cardiologist', type: 'Doctor', doctor: true, dept: cardio },
+    { id: 'e2', code: 'EMP002', name: 'Mr. Arjun Das', designation: 'Staff Nurse', type: 'Contract', dept: cardio },
+    { id: 'e3', code: 'EMP010', name: 'Ms. Kavya Rao', designation: 'Physiotherapist', type: 'Permanent', dept: ortho },
+    { id: 'e4', code: 'EMP020', name: 'Imran Shaikh', designation: null, type: null, dept: cityEr },
+    { id: 'e5', code: 'EMP099', name: 'Lata Menon', designation: 'Housekeeping', type: 'Contract', dept: null },
+  ];
   srv.targetPaise = 5_580_000_000;
   srv.blockScreenshots = false;
   srv.dropRefreshReplies = 0;
@@ -225,9 +299,12 @@ const tile = (metric: string, unit: string, value: number | null, compareValue: 
 const homeDto = (u: FakeUser) => ({
   date: '2026-12-10', compareDate: '2026-12-03', upTo: NOW_TIME, refreshedAt: new Date(Date.now()).toISOString(),
   tiles: [
-    tile('billed', 'paise', 184_000_000, 173_600_000, { sources: SOURCES }),
-    tile('collected', 'paise', 151_000_000, 155_700_000, { sources: SOURCES }),
-    tile('outstanding', 'paise', 2_360_000_000, 2_318_000_000),
+    // Like the API: Level 2 (department heads) gets no revenue tiles at all.
+    ...(u.departmentName ? [] : [
+      tile('billed', 'paise', 184_000_000, 173_600_000, { sources: SOURCES }),
+      tile('collected', 'paise', 151_000_000, 155_700_000, { sources: SOURCES }),
+      tile('outstanding', 'paise', 2_360_000_000, 2_318_000_000),
+    ]),
     tile('opd', 'count', 412, 391, { breakdown: [{ key: 'NEW', value: 120 }, { key: 'FOLLOW_UP', value: 292 }] }),
     tile('registrations', 'count', 60, 60), tile('admissions', 'count', 12, 10), tile('discharges', 'count', 9, 11),
     tile('er', 'count', 30, 28), tile('surgeries', 'count', 7, 7),
@@ -259,8 +336,17 @@ const metricDto = (metric: string, q: URLSearchParams) => {
           ? [{ key: 'doc1|Dr. Meera Iyer', label: 'Dr. Meera Iyer', departmentId: 'd1', departmentName: 'Cardiology', value: total, compareValue: null }]
           : null,
     sources: metric === 'collected' ? SOURCES : null, compareSources: null,
+    // Gross − discounts − cancelled = billed; refunds apart (MA-REV-01).
+    parts: metric === 'billed' ? { gross: total + 8_000_000, discounts: 6_000_000, cancelled: 2_000_000, refunds: 1_000_000 } : null,
+    compareParts: null,
+    // Each adds up to collected (MA-REV-04).
+    counters: metric === 'collected' ? [{ key: 'u9', label: 'Priya (front desk)', value: total - 51_000_000, compareValue: null }, { key: '', label: 'Not recorded', value: 51_000_000, compareValue: null }] : null,
+    shifts: metric === 'collected' ? [{ key: 'MORNING', value: total - 1_000_000, compareValue: null }, { key: '', value: 1_000_000, compareValue: null }] : null,
   };
 };
+const wardRow = (ward: string, bedDays: number, ipNetPaise: number, discharges: number, averageStayDays: number | null) => ({
+  ward, bedDays, ipNetPaise, arpobPaise: bedDays > 0 ? Math.round(ipNetPaise / bedDays) : null, discharges, averageStayDays,
+});
 
 const reply = (status: number, body?: unknown) =>
   ({ ok: status < 400, status, text: async () => (body === undefined ? '' : JSON.stringify(body)) }) as unknown as Response;
@@ -382,6 +468,17 @@ function handle(method: string, path: string, headers: Record<string, string>, b
       if (method === 'PUT') srv.prefs = { ...srv.prefs, ...body };
       return reply(200, srv.prefs);
     }
+    if (path === '/management/alerts/push-device' && method === 'PUT') {
+      if (srv.pushFail > 0) {
+        srv.pushFail--;
+        return reply(500, { error: 'Internal Server Error' });
+      }
+      // Like the API: only this phone's own signed-in session may register it.
+      const s = srv.sessions.find((x) => x.id === a.sessionId);
+      if (!s || s.deviceId !== body.deviceId || body.platform !== 'android') return reply(403, { error: 'Push token device does not match the signed-in session' });
+      srv.pushDevices.set(`${me.id}|${String(body.deviceId)}`, { userId: me.id, deviceId: String(body.deviceId), platform: String(body.platform), token: String(body.token) });
+      return reply(200, { id: 'pd1', deviceId: body.deviceId, platform: body.platform, active: true });
+    }
     if (path === '/management/alerts/rules' && method === 'GET') {
       const kinds = me.role === 'MANAGEMENT_LEVEL_2' ? ['OUTSTANDING_ABOVE', 'BILL_ABOVE', 'OPD_BELOW_USUAL', 'ER_CASES_PER_HOUR_ABOVE'] : ['WARD_OCCUPANCY_ABOVE', 'OUTSTANDING_ABOVE', 'BILL_ABOVE', 'OPD_BELOW_USUAL', 'ER_CASES_PER_HOUR_ABOVE'];
       return reply(200, { rules: srv.rules, kinds, wards: me.role === 'MANAGEMENT_LEVEL_2' ? [] : ['General ward', 'ICU'] });
@@ -408,14 +505,49 @@ function handle(method: string, path: string, headers: Record<string, string>, b
       if (al) al.readAt = new Date(Date.now()).toISOString();
       return reply(204);
     }
+    if (srv.insightsStatus === 426) return reply(426, { error: 'This app version is no longer supported. Update the app to continue.', code: 'APP_UPDATE_REQUIRED' });
     if (srv.insightsStatus !== 200) return reply(srv.insightsStatus, { error: 'Insufficient permissions' });
+    if (path === '/management/insights/refresh' && method === 'POST') return srv.refreshRoute ? reply(200, { refreshedAt: new Date(Date.now()).toISOString(), refreshed: true }) : reply(404, { error: 'Not found' });
     if (path === '/management/insights/home') return reply(200, homeDto(me));
     if (path === '/management/insights/beds') {
       if (me.departmentName) return reply(200, { date: null, refreshedAt: null, unavailable: DEPT_BEDS, totals: null, wards: [] });
       return reply(200, { date: '2026-12-10', refreshedAt: new Date(Date.now()).toISOString(), unavailable: null, totals: { inService: 200, occupied: 168, vacant: 20, cleaning: 8, blocked: 4, occupancy: 84 }, wards: [] });
     }
-    if (path === '/management/insights/filters') return reply(200, { departments: [{ id: 'd1', name: 'Cardiology' }], doctors: [{ id: 'doc1', name: 'Dr. Meera Iyer', departmentId: 'd1' }] });
+    if (path === '/management/insights/filters') return reply(200, { departments: [{ id: 'd1', name: 'Cardiology' }], doctors: [{ id: 'doc1', name: 'Dr. Meera Iyer', departmentId: 'd1' }], doctorFinance: srv.doctorFinance });
+    if (path === '/management/insights/wards') {
+      // Like the API: money for one doctor needs doctor-wise finance access.
+      if (query.get('doctorId') && !srv.doctorFinance) return reply(403, { error: 'Doctor-wise revenue needs doctor-wise finance access', code: 'DOCTOR_FINANCE_REQUIRED' });
+      // Like the API: Level 2 gets bed-days and stays, never revenue.
+      const strip = (w: ReturnType<typeof wardRow>) => (me.departmentName ? { ...w, ipNetPaise: null, arpobPaise: null } : w);
+      return reply(200, { from: '2026-12-10', to: '2026-12-10', refreshedAt: null, totals: strip(wardRow('All wards', 30, 600_000_00, 5, 4.4)), wards: [wardRow('ICU', 10, 400_000_00, 2, 6.5), wardRow('General ward', 20, 200_000_00, 3, 3.0), wardRow('No ward recorded', 0, 0, 0, null)].map(strip) });
+    }
+    if (path === '/management/insights/inpatient-advances') {
+      return reply(200, {
+        asOf: new Date(Date.now()).toISOString(),
+        totals: { inpatients: 2, advanceHeldPaise: 60_000_00, runningBillPaise: 90_000_00, aboveAdvance: 1, shortfallPaise: 40_000_00 },
+        rows: [
+          { visitId: 'v1', admissionNumber: 'IP-1', uhid: 'UH-2001', departmentName: 'Cardiology', ward: 'ICU', admittedOn: '2026-12-07', advanceHeldPaise: 10_000_00, runningBillPaise: 50_000_00, shortfallPaise: 40_000_00, billAboveAdvance: true },
+          { visitId: 'v2', admissionNumber: 'IP-2', uhid: 'UH-2002', departmentName: 'Cardiology', ward: 'General ward', admittedOn: '2026-12-09', advanceHeldPaise: 50_000_00, runningBillPaise: 40_000_00, shortfallPaise: 0, billAboveAdvance: false },
+        ],
+      });
+    }
     if (path === '/management/insights/open-dues') return reply(200, []);
+    if (path === '/management/insights/staff') {
+      if (srv.staffFail > 0) { srv.staffFail--; return reply(500, { error: 'Something went wrong' }); }
+      const branch = query.get('branchId');
+      // Same rules as the API: Level 2 sees only their department; staff with no department only with every branch in view.
+      const mine = srv.staff.filter((e) => (me.departmentName ? e.dept?.name === me.departmentName : true) && (branch ? e.dept?.branchId === branch : true) && (e.dept || (!branch && !me.departmentName)));
+      const groups = new Map<string, { id: string | null; name: string; branchName: string | null; doctors: number; staff: { id: string; code: string; name: string; designation: string | null; type: string | null; doctor: boolean }[] }>();
+      for (const e of mine) {
+        const k = e.dept?.id ?? '';
+        if (!groups.has(k)) groups.set(k, { id: e.dept?.id ?? null, name: e.dept?.name ?? 'No department', branchName: e.dept?.branchName ?? null, doctors: 0, staff: [] });
+        const g = groups.get(k)!;
+        g.staff.push({ id: e.id, code: e.code, name: e.name, designation: e.designation, type: e.type, doctor: e.doctor === true });
+        if (e.doctor) g.doctors++;
+      }
+      const departments = [...groups.values()].sort((a, b) => Number(a.id === null) - Number(b.id === null) || a.name.localeCompare(b.name));
+      return reply(200, { updatedAt: new Date(Date.now()).toISOString(), total: mine.length, doctors: mine.filter((e) => e.doctor).length, departments });
+    }
     if (path === '/management/insights/targets') {
       if (srv.targetPaise === null) return reply(200, { date: '2026-12-10', available: false, reason: 'No revenue target is set for this month.', rows: [] });
       const daily = Math.round(srv.targetPaise / 31);
@@ -435,7 +567,7 @@ function handle(method: string, path: string, headers: Record<string, string>, b
       ];
       if (query.get('sort') === 'date') bills.reverse();
       const total = TOTAL[query.get('metric') ?? 'billed'][0];
-      return reply(200, { metric: query.get('metric'), from: '2026-12-10', to: '2026-12-10', upTo: NOW_TIME, totalPaise: total, billsPaise: 184_000_000, otherPaise: total - 184_000_000, count: 2, bills });
+      return reply(200, { metric: query.get('metric'), part: query.get('part'), from: '2026-12-10', to: '2026-12-10', upTo: NOW_TIME, totalPaise: total, billsPaise: 184_000_000, otherPaise: total - 184_000_000, count: 2, bills });
     }
     m = /^\/management\/insights\/metrics\/(\w+)$/.exec(path);
     if (m) return reply(200, metricDto(m[1], query));
@@ -532,6 +664,11 @@ beforeEach(async () => {
   mockBio.lastOptions = null;
   mockCapture.prevent = 0;
   mockCapture.allow = 0;
+  Object.assign(mockPush, { granted: true, canAskAgain: true, grantOnAsk: true, asked: 0, tokenError: null, token: 'fcm-token-1', channels: [], lastResponse: null });
+  mockPush.token$.clear();
+  mockPush.received$.clear();
+  mockPush.response$.clear();
+  Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
   clockOffset = 0;
   resetServer();
   appStateListeners.clear();
@@ -629,11 +766,12 @@ test('authenticator setup for a user without one, then signed in; the key is nev
   // Level 2 sees no revenue, collections or dues (not on home, not in the tab bar), but the other figures.
   expect(screen.getByLabelText(/^OPD visits:/)).toBeTruthy();
   expect(screen.getByLabelText(/^Surgeries:/)).toBeTruthy();
-  expect(screen.getByText(/aren't part of your access/)).toBeTruthy();
+  expect(screen.queryByText('Revenue today')).toBeNull();
   expect(screen.queryByLabelText(/^Billed today/)).toBeNull();
   expect(screen.queryByLabelText(/^Collected:/)).toBeNull();
   expect(screen.queryByLabelText(/^Outstanding:/)).toBeNull();
   expect(screen.queryByRole('tab', { name: 'Revenue' })).toBeNull();
+  expect(screen.getByRole('tab', { name: 'Staff' })).toBeTruthy();
 });
 
 test('MA-AUTH-01: the API refuses an account without management access before any code or session', async () => {
@@ -873,7 +1011,7 @@ test('offline at launch: saved figures shown read-only with their time; reconnec
   await enterPin('482915');
   expect(await screen.findByText(/Showing figures saved at/, {}, { timeout: 4000 })).toBeTruthy();
   expect(screen.getByLabelText(/^Billed today ₹18\.4 L/)).toBeTruthy();
-  expect(screen.getByLabelText(/^Billing today: ₹18\.4 L of ₹18\.0 L/)).toBeTruthy(); // targets saved with the figures
+  expect(screen.getByLabelText(/^Collected: ₹15\.1 L/)).toBeTruthy();
   expect(refreshToken()).toBeTruthy(); // not signed out for being offline
 
   srv.down = false;
@@ -913,7 +1051,7 @@ test('saved figures older than 7 days are not shown offline', async () => {
   expect(mockFiles.has('figures.cache')).toBe(false);
 });
 
-test('server refuses this app version: blocked with the server message, no figures (no update flow)', async () => {
+test('server refuses this app version at launch: blocked with the server message, no figures', async () => {
   await launch();
   await createPinAndReachLogin();
   await signInNewDevice();
@@ -922,9 +1060,34 @@ test('server refuses this app version: blocked with the server message, no figur
   srv.minVersion = '9.0.0';
   await launch();
   await enterPin('482915');
-  expect(await screen.findByText('App version not supported', {}, { timeout: 4000 })).toBeTruthy();
+  expect(await screen.findByText('Update needed', {}, { timeout: 4000 })).toBeTruthy();
   expect(screen.getByText(/no longer supported/)).toBeTruthy();
   expect(screen.queryByText(HOME)).toBeNull();
+  // iPhone with no App Store link configured: no button, the screen says how to update.
+  expect(screen.queryByText('Update the app')).toBeNull();
+  expect(screen.getByText(/Install the latest version/)).toBeTruthy();
+});
+
+test('MA-AUTH-07: a 426 during use blocks the app; Update opens the store only when tapped', async () => {
+  Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+  const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await fireEvent.press(await screen.findByLabelText(/^OPD visits: /));
+  await waitFor(() => expect(metricCalls('opd').length).toBeGreaterThan(0));
+  await screen.findByRole('tab', { name: 'Week' });
+  srv.insightsStatus = 426;
+  await fireEvent.press(screen.getByRole('tab', { name: 'Week' }));
+  expect(await screen.findByText('Update needed', {}, { timeout: 4000 })).toBeTruthy();
+  expect(openURL).not.toHaveBeenCalledWith(expect.stringContaining('play.google.com'));
+  await fireEvent.press(screen.getByText('Update the app'));
+  expect(openURL).toHaveBeenCalledWith('https://play.google.com/store/apps/details?id=com.medvel.management');
+  // Once updated, Try again confirms the session and lets the user back in.
+  srv.insightsStatus = 200;
+  await fireEvent.press(screen.getByText('Try again'));
+  await waitFor(() => expect(screen.queryByText('Update needed')).toBeNull(), { timeout: 4000 });
+  openURL.mockRestore();
 });
 
 // =====================================================================================
@@ -972,6 +1135,89 @@ test('MA-AUTH-06: a hospital that blocks screenshots: applied when signed in, of
   await screen.findByText('Welcome back', {}, { timeout: 4000 });
   await waitFor(() => expect(mockCapture.allow).toBeGreaterThan(0));
   expect(mockStore.has('medvel.policy.screenshots')).toBe(false);
+});
+
+test('MA-AUTH-06: Block screenshots in Settings: off by default, on at once, kept for this account', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openSettings();
+  const toggle = await screen.findByRole('switch', { name: 'Block screenshots' });
+  expect(toggle.props.value).toBe(false);
+  expect(mockCapture.prevent).toBe(0);
+  await fireEvent(toggle, 'valueChange', true);
+  await waitFor(() => expect(mockCapture.prevent).toBeGreaterThan(0));
+  expect(screen.getByRole('switch', { name: 'Block screenshots' }).props.value).toBe(true);
+  await screen.unmount();
+
+  // Kept after the app is closed.
+  mockCapture.prevent = 0;
+  await launch();
+  await enterPin('482915');
+  await screen.findByLabelText(/^Billed today /, {}, { timeout: 4000 });
+  await waitFor(() => expect(mockCapture.prevent).toBeGreaterThan(0));
+  await openSettings();
+  const again = await screen.findByRole('switch', { name: 'Block screenshots' });
+  expect(again.props.value).toBe(true);
+  mockCapture.allow = 0;
+  await fireEvent(again, 'valueChange', false);
+  await waitFor(() => expect(mockCapture.allow).toBeGreaterThan(0));
+});
+
+test('MA-AUTH-06: when the hospital blocks screenshots, the switch is on and cannot be turned off', async () => {
+  srv.blockScreenshots = true;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openSettings();
+  await waitFor(() => expect(screen.getByRole('switch', { name: 'Block screenshots' }).props.value).toBe(true));
+  expect(screen.getByRole('switch', { name: 'Block screenshots' }).props.disabled).toBe(true);
+  expect(screen.getByText('Required by your hospital')).toBeTruthy();
+});
+
+test('settings: search narrows the settings; no match; clear', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openSettings();
+  const search = screen.getByLabelText('Search settings');
+  await fireEvent.changeText(search, 'screenshot');
+  expect(screen.getByRole('switch', { name: 'Block screenshots' })).toBeTruthy();
+  expect(screen.getByText('PRIVACY AND SECURITY')).toBeTruthy();
+  expect(screen.queryByLabelText('About these figures')).toBeNull();
+  expect(screen.queryByText('QUIET HOURS')).toBeNull();
+  expect(screen.queryByText('GENERAL')).toBeNull();
+
+  await fireEvent.changeText(search, '  QUIET  ');
+  expect(screen.getByText('QUIET HOURS')).toBeTruthy();
+  expect(screen.queryByRole('switch', { name: 'Block screenshots' })).toBeNull();
+
+  await fireEvent.changeText(search, 'default branch');
+  expect(screen.getByText('Default branch')).toBeTruthy();
+  expect(screen.queryByText('Default period')).toBeNull();
+
+  await fireEvent.changeText(search, 'sign out');
+  expect(screen.getByRole('button', { name: 'Sign out' })).toBeTruthy();
+
+  await fireEvent.changeText(search, 'zzz');
+  expect(screen.getByText('No settings match “zzz”.')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+
+  await fireEvent.press(screen.getByLabelText('Clear search'));
+  expect(screen.getByLabelText('About these figures')).toBeTruthy();
+  expect(screen.getByText('QUIET HOURS')).toBeTruthy();
+  expect(screen.getByRole('switch', { name: 'Block screenshots' })).toBeTruthy();
+});
+
+test('settings: Level 2 search does not offer money settings', async () => {
+  srv.users.find((u) => u.login === 'newmd')!.totp = true;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice('newmd');
+  await screen.findByLabelText(/^OPD visits:/);
+  await openSettings();
+  await fireEvent.changeText(screen.getByLabelText('Search settings'), 'amounts');
+  expect(screen.getByText('No settings match “amounts”.')).toBeTruthy();
 });
 
 test('login form: fields stay usable with the keyboard (focus and next/go keys)', async () => {
@@ -1251,7 +1497,7 @@ test('settings: saved on the server at once, in its units', async () => {
   await waitFor(() => expect(srv.prefs.targetReachedEnabled).toBe(false));
 });
 
-test('Level 2: the Revenue tab and money settings are not offered', async () => {
+test('Level 2: money settings are not offered', async () => {
   srv.users.find((u) => u.login === 'newmd')!.totp = true;
   await launch();
   await createPinAndReachLogin();
@@ -1300,23 +1546,39 @@ test('settings: add a ward alert, change its limit, mark it urgent, remove it', 
   await waitFor(() => expect(srv.rules.map((r) => r.kind)).toEqual(['OUTSTANDING_ABOVE']));
 });
 
-test('home: targets card against the revenue target, opening the figure for its period', async () => {
+test('home: revenue, collected and dues come first; no targets; the time of the last update', async () => {
   await launch();
   await createPinAndReachLogin();
   await signInNewDevice();
-  const row = await screen.findByLabelText('Billing today: ₹18.4 L of ₹18.0 L, 102% of target. Ahead of pace by ₹9.4 L. Open details');
-  expect(screen.getByLabelText('Collections today: ₹5.1 L of ₹17.0 L, 30% of target. Behind pace by ₹3.4 L. Open details')).toBeTruthy();
-  await fireEvent.press(screen.getByLabelText(/^Billing this month: /));
-  await waitFor(() => expect(metricCalls('billed').at(-1)!.query).toMatchObject({ period: 'month', offset: '0' }));
-  expect(row).toBeTruthy();
+  await screen.findByLabelText(/^Billed today /);
+  const order = screen.getAllByText(/^(Revenue today|Patients|Beds)$/).map((n) => n.props.children);
+  expect(order).toEqual(['Revenue today', 'Patients', 'Beds']);
+  expect(screen.getByLabelText(/^Collected: /)).toBeTruthy();
+  expect(screen.getByLabelText(/^Outstanding: /)).toBeTruthy();
+  expect(screen.queryByText('Targets')).toBeNull();
+  expect(calls('/management/insights/targets')).toHaveLength(0);
+  // The real time of the last update, not the 15-minute slot.
+  expect(screen.getByText(/^Updated \d{1,2}:\d{2}( [ap]m)? · pull down to update$/i)).toBeTruthy();
 });
 
-test('home: with no target set, the card says so', async () => {
-  srv.targetPaise = null;
+test('home: pulling down asks the server to update the figures first, then reloads them', async () => {
   await launch();
   await createPinAndReachLogin();
   await signInNewDevice();
-  expect(await screen.findByText('No revenue target is set for this month.')).toBeTruthy();
+  await screen.findByLabelText(/^Billed today /);
+  const homes = calls('/management/insights/home').length;
+  await pullToRefresh();
+  const refreshAt = srv.calls.findIndex((c) => c.path === '/management/insights/refresh');
+  expect(refreshAt).toBeGreaterThan(-1);
+  expect(srv.calls[refreshAt].method).toBe('POST');
+  // The figures are read after the refresh, never before it.
+  const homeAfter = srv.calls.findIndex((c, i) => i > refreshAt && c.path === '/management/insights/home');
+  expect(homeAfter).toBeGreaterThan(refreshAt);
+  expect(calls('/management/insights/home').length).toBe(homes + 1);
+  // An API without the route still reloads.
+  srv.refreshRoute = false;
+  await pullToRefresh();
+  await waitFor(() => expect(calls('/management/insights/home').length).toBe(homes + 2));
 });
 
 test('figure detail: walk-ins with appointments, and the bills behind billed', async () => {
@@ -1332,8 +1594,129 @@ test('figure detail: walk-ins with appointments, and the bills behind billed', a
   await fireEvent.press(await screen.findByText('View the bills behind this figure'));
   expect(await screen.findByLabelText('Bill IP-24817, UHID UH-1001, 2026-12-10, ₹15.0 L')).toBeTruthy();
   expect(calls('/management/insights/bills')[0].query).toMatchObject({ metric: 'billed', period: 'day', offset: '0', sort: 'amount', limit: '100' });
+  expect(calls('/management/insights/bills')[0].query?.part).toBeUndefined();
   await fireEvent.press(screen.getByRole('radio', { name: 'Latest' }));
   await waitFor(() => expect(calls('/management/insights/bills').at(-1)!.query).toMatchObject({ sort: 'date' }));
+});
+
+test('MA-REV-01: billed splits into gross, discounts and cancellations; each line opens its bills', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await fireEvent.press(await screen.findByLabelText(/^Billed today /));
+  expect(await screen.findByLabelText('Gross billing: ₹19.2 L')).toBeTruthy();
+  expect(screen.getByLabelText('Discounts: − ₹60,000')).toBeTruthy();
+  expect(screen.getByLabelText('Cancellations: − ₹20,000')).toBeTruthy();
+  expect(screen.getByText('Net billed')).toBeTruthy();
+  expect(screen.getByLabelText('Refunds paid out: ₹10,000')).toBeTruthy();
+  await fireEvent.press(screen.getByLabelText('Discounts: − ₹60,000'));
+  await waitFor(() => expect(calls('/management/insights/bills').at(-1)!.query).toMatchObject({ metric: 'billed', part: 'discounts', period: 'day' }));
+  expect(await screen.findByText('Bills behind discounts')).toBeTruthy();
+});
+
+test('MA-REV-04: collections by counter and by shift, each adding up to collected', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await fireEvent.press(await screen.findByLabelText(/^Collected: /));
+  expect(await screen.findByText(/^By counter \(who took the money\)$/i)).toBeTruthy();
+  expect(screen.getByLabelText('Priya (front desk): ₹10.0 L')).toBeTruthy();
+  expect(screen.getByLabelText('Not recorded: ₹5.1 L')).toBeTruthy();
+  expect(screen.getByText(/^By shift$/i)).toBeTruthy();
+  expect(screen.getByLabelText('Morning shift: ₹15.0 L')).toBeTruthy();
+  expect(screen.getByLabelText('Shift not recorded: ₹10,000')).toBeTruthy();
+});
+
+test('MA-DUE-03: advances held for patients admitted now, with bills above their advance', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await fireEvent.press(await screen.findByLabelText(/^Outstanding/));
+  expect(await screen.findByText(/^Advances held now$/i)).toBeTruthy();
+  expect(screen.getByLabelText('Advance held: ₹60,000')).toBeTruthy();
+  expect(screen.getByLabelText('Bill above advance: 1 · ₹40,000')).toBeTruthy();
+  expect(screen.getByLabelText('UHID UH-2001, ICU, advance ₹10,000, running bill ₹50,000, short by ₹40,000')).toBeTruthy();
+  expect(screen.getByLabelText('UHID UH-2002, General ward, advance ₹50,000, running bill ₹40,000, covered')).toBeTruthy();
+  expect(calls('/management/insights/inpatient-advances')[0].query).toEqual({ limit: '20' });
+});
+
+test('MA-BED-02/03: average stay and ARPOB by ward; empty wards left out', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await fireEvent.press(await screen.findByLabelText(/^IPD patients: /));
+  expect(await screen.findByText(/^By ward · /i)).toBeTruthy();
+  expect(screen.getByLabelText('ICU: 10 bed-days, 2 discharged, average stay 6.5 days, revenue per occupied bed ₹40,000')).toBeTruthy();
+  expect(screen.getByLabelText('All wards: 30 bed-days, 5 discharged, average stay 4.4 days, revenue per occupied bed ₹20,000')).toBeTruthy();
+  expect(screen.queryByLabelText(/^No ward recorded/)).toBeNull();
+  expect(screen.getByLabelText('Revenue per occupied bed: ₹20,000')).toBeTruthy();
+  expect(calls('/management/insights/wards')[0].query).toEqual({ period: 'day', offset: '0' });
+});
+
+test('Level 2: in-patients by ward with stays but no revenue anywhere', async () => {
+  srv.users.find((u) => u.login === 'newmd')!.totp = true;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice('newmd');
+  await fireEvent.press(await screen.findByLabelText(/^IPD patients: /));
+  expect(await screen.findByText(/^By ward · /i)).toBeTruthy();
+  expect(screen.getByLabelText('ICU: 10 bed-days, 2 discharged, average stay 6.5 days')).toBeTruthy();
+  expect(screen.queryByText('ARPOB')).toBeNull();
+  expect(screen.queryByLabelText(/^Revenue per occupied bed/)).toBeNull();
+  // Level 2 never asks for money figures.
+  expect(srv.calls.filter((c) => /\/metrics\/(billed|collected|outstanding)$/.test(c.path) || ['/management/insights/bills', '/management/insights/open-dues', '/management/insights/inpatient-advances', '/management/insights/targets'].includes(c.path))).toEqual([]);
+});
+
+test('MA-PERF-02: without doctor-wise finance access, money is never split by doctor', async () => {
+  srv.doctorFinance = false;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await fireEvent.press(await screen.findByLabelText(/^Billed today /));
+  await fireEvent.press(await screen.findByLabelText('Cardiology: ₹18.4 L. Filter by Cardiology'));
+  await waitFor(() => expect(metricCalls('billed').at(-1)!.query).toMatchObject({ departmentId: 'd1' }));
+  expect(metricCalls('billed').every((c) => c.query?.groupBy !== 'doctor' && !c.query?.doctorId)).toBe(true);
+  expect(screen.queryByText(/All doctors/)).toBeNull();
+  // Counts can still be split by doctor.
+  await fireEvent.press(screen.getByLabelText('Back'));
+  await fireEvent.press(await screen.findByLabelText(/^OPD visits: /));
+  await fireEvent.press(await screen.findByLabelText(/^Cardiology: .*Filter by Cardiology$/));
+  await waitFor(() => expect(metricCalls('opd').at(-1)!.query).toMatchObject({ departmentId: 'd1', groupBy: 'doctor' }));
+});
+
+test('MA-PERF-01/03: department scorecard with several figures; sort, search, tap for the trend', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await fireEvent.press(await screen.findByLabelText(/^Leaderboard/));
+  await fireEvent.press(await screen.findByText('Scorecards'));
+  const row = await screen.findByLabelText(/^Cardiology\. OPD visits 412.*Net revenue ₹18\.4 L.*Open trend$/);
+  for (const f of ['opd', 'admissions', 'surgeries', 'billed', 'averageStay']) {
+    expect(metricCalls(f).at(-1)!.query).toMatchObject({ groupBy: 'department', compare: 'previous', period: 'month', offset: '0' });
+  }
+  await fireEvent.press(screen.getByLabelText(/^Sort by Net revenue, highest first/));
+  await fireEvent.press((await screen.findAllByText('Avg stay')).at(-1)!); // the option in the sort sheet
+  expect(await screen.findByLabelText(/^Sort by Avg stay, highest first/)).toBeTruthy();
+  await fireEvent.changeText(screen.getByLabelText('Search'), 'zzz');
+  expect(await screen.findByText('Nothing matches your search.')).toBeTruthy();
+  await fireEvent.changeText(screen.getByLabelText('Search'), 'card');
+  await fireEvent.press(await screen.findByLabelText(/^Cardiology\. /));
+  // Opens the sorted figure's trend for that department.
+  await waitFor(() => expect(metricCalls('averageStay').at(-1)!.query).toMatchObject({ departmentId: 'd1', period: 'month' }));
+  expect(row).toBeTruthy();
+});
+
+test('MA-PERF-02: doctor scorecard shows revenue only with doctor-wise finance access', async () => {
+  srv.doctorFinance = false;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await fireEvent.press(await screen.findByLabelText(/^Leaderboard/));
+  await fireEvent.press(await screen.findByText('Scorecards'));
+  await fireEvent.press(await screen.findByText('Doctors'));
+  const row = await screen.findByLabelText(/^Dr\. Meera Iyer\. OPD consults/);
+  expect(row.props.accessibilityLabel).not.toMatch(/Revenue/);
+  expect(metricCalls('billed').some((c) => c.query?.groupBy === 'doctor')).toBe(false);
 });
 
 test('notifications: targets filter, urgent alerts, and quiet-hours delivery shown', async () => {
@@ -1354,4 +1737,288 @@ test('notifications: targets filter, urgent alerts, and quiet-hours delivery sho
   await fireEvent.press(screen.getByText('Targets · 1'));
   expect(screen.getByText("Billing reached today's target")).toBeTruthy();
   expect(screen.queryByText(/^Refund of/)).toBeNull();
+});
+
+
+// =====================================================================================
+// Push alerts: this phone registers for lock-screen alerts; taps open Notifications
+// =====================================================================================
+const onAndroid = () => Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+const pushPuts = () => calls('/management/alerts/push-device').filter((c) => c.method === 'PUT');
+
+test('push: after sign-in this Android phone registers its token, once; Settings says it is on', async () => {
+  onAndroid();
+  mockPush.granted = false; // first run: Android asks
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await waitFor(() => expect(pushPuts()).toHaveLength(1));
+  const session = srv.sessions.find((x) => x.userId === 'u1' && !x.revoked)!;
+  expect(pushPuts()[0].body).toEqual({ deviceId: session.deviceId, platform: 'android', token: 'fcm-token-1' });
+  expect(srv.pushDevices.get(`u1|${session.deviceId}`)?.token).toBe('fcm-token-1');
+  expect(mockPush.asked).toBe(1);
+  expect(mockPush.channels).toContain('alerts'); // channel first (Android 13 asks only then)
+  await openSettings();
+  expect(await screen.findByText('On for this phone')).toBeTruthy();
+  await tick(50);
+  expect(pushPuts()).toHaveLength(1); // not again on every screen
+});
+
+test('push: permission refused: nothing registered, the app works, Settings offers the phone settings', async () => {
+  onAndroid();
+  mockPush.granted = false;
+  mockPush.grantOnAsk = false;
+  const open = jest.spyOn(Linking, 'openSettings').mockResolvedValue(undefined);
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openSettings();
+  expect(await screen.findByText('Notifications are turned off for this app in the phone settings')).toBeTruthy();
+  expect(pushPuts()).toHaveLength(0);
+  await fireEvent.press(screen.getByLabelText('Lock-screen alerts: Open settings'));
+  expect(open).toHaveBeenCalled();
+  open.mockRestore();
+});
+
+test('push: no Firebase in this build: explained, nothing sent, the inbox still works', async () => {
+  onAndroid();
+  mockPush.tokenError = 'Default FirebaseApp is not initialized in this process';
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openSettings();
+  expect(await screen.findByText(/no Firebase set-up/)).toBeTruthy();
+  expect(pushPuts()).toHaveLength(0);
+  expect(screen.getByLabelText('Notifications, 1 unread')).toBeTruthy();
+});
+
+test('push: the server could not save it: Try again registers it', async () => {
+  onAndroid();
+  srv.pushFail = 1;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openSettings();
+  expect(await screen.findByText("Couldn't turn on lock-screen alerts. Tap to try again.")).toBeTruthy();
+  expect(srv.pushDevices.size).toBe(0);
+  await fireEvent.press(screen.getByLabelText('Lock-screen alerts: Try again'));
+  expect(await screen.findByText('On for this phone')).toBeTruthy();
+  expect(srv.pushDevices.size).toBe(1);
+});
+
+test('push: iPhone: not registered (the server sends through Firebase), and Settings says so', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openSettings();
+  expect(await screen.findByText(/not yet available on iPhone/)).toBeTruthy();
+  expect(pushPuts()).toHaveLength(0);
+});
+
+test('push: a new token from Firebase is sent to the server', async () => {
+  onAndroid();
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await waitFor(() => expect(pushPuts()).toHaveLength(1));
+  await act(async () => mockPush.token$.forEach((l) => l({ type: 'android', data: 'fcm-token-2' })));
+  await waitFor(() => expect(pushPuts()).toHaveLength(2));
+  expect([...srv.pushDevices.values()][0].token).toBe('fcm-token-2');
+});
+
+test('push: an alert arriving while the app is open refreshes the bell', async () => {
+  onAndroid();
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await screen.findByLabelText('Notifications, 1 unread');
+  srv.alerts.unshift({ id: 'al9', type: 'LARGE_REFUND', title: 'Refund', lockScreenText: 'x', amountPaise: 3_000_000, details: null, businessDate: '2026-12-10', readAt: null, createdAt: '2026-12-10T05:20:00.000Z' });
+  await act(async () => mockPush.received$.forEach((l) => l({})));
+  expect(await screen.findByLabelText('Notifications, 2 unread')).toBeTruthy();
+});
+
+test('push: tapping an alert opens Notifications', async () => {
+  onAndroid();
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await act(async () => mockPush.response$.forEach((l) => l(tapResponse)));
+  expect(await screen.findByText('Mark all read')).toBeTruthy();
+  expect(screen.getByText('All · 2')).toBeTruthy();
+});
+
+test('push: an alert tapped before sign-in opens Notifications only once signed in', async () => {
+  onAndroid();
+  mockPush.lastResponse = tapResponse; // the app was started from the alert
+  await launch();
+  await createPinAndReachLogin();
+  expect(screen.queryByText('Mark all read')).toBeNull(); // not on the sign-in screen
+  await submitCredentials();
+  await screen.findByText('Verify this phone');
+  await enterCode(GOOD_CODE);
+  // Straight to Notifications once signed in.
+  expect(await screen.findByText('Mark all read', {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.getByText('All · 2')).toBeTruthy();
+  expect(mockPush.lastResponse).toBeNull(); // handled once
+});
+
+test('push: after sign-out, the next user on this phone registers it for themselves', async () => {
+  onAndroid();
+  srv.users.find((u) => u.login === 'root')!.role = 'MANAGEMENT_LEVEL_1';
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await waitFor(() => expect(pushPuts()).toHaveLength(1));
+  await signOutInSettings();
+  await screen.findByText('You have signed out.');
+  await submitCredentials('root');
+  await screen.findByText('Verify this phone');
+  await enterCode(GOOD_CODE);
+  await screen.findByText(HOME, {}, { timeout: 4000 });
+  await waitFor(() => expect(pushPuts()).toHaveLength(2));
+  expect([...srv.pushDevices.values()].map((d) => d.userId).sort()).toEqual(['u1', 'u4']);
+});
+
+// =====================================================================================
+// Staff: Employee Master by department, in the nav bar where Revenue was
+// =====================================================================================
+async function openStaff() {
+  await fireEvent.press(screen.getByRole('tab', { name: 'Staff' }));
+  return screen.findByText('STAFF BY DEPARTMENT');
+}
+const staffRow = (name: string) => screen.queryByLabelText(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')},`));
+
+const deptCard = (name: string) => screen.queryByLabelText(new RegExp(`^${name}(, [^:]+)?: .*Open staff list$`));
+
+test('staff: Staff replaces Revenue in the nav bar; departments with staff and doctor counts', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  expect(screen.queryByRole('tab', { name: 'Revenue' })).toBeNull();
+  await openStaff();
+  // Doctors are counted with the staff.
+  expect(await screen.findByText('6 staff')).toBeTruthy();
+  expect(screen.getByText('All branches · 2 doctors · 4 departments')).toBeTruthy();
+  expect(calls('/management/insights/staff').at(-1)!.query).toEqual({});
+  // Departments A–Z, "No department" last, each with its counts; branch shown when every branch is in view.
+  const cards = screen.getAllByLabelText(/Open staff list$/).map((c) => c.props.accessibilityLabel.split(':')[0]);
+  expect(cards).toEqual(['Cardiology, Main branch', 'Emergency, City branch', 'Orthopaedics, Main branch', 'No department']);
+  expect(deptCard('Cardiology')!.props.accessibilityLabel).toBe('Cardiology, Main branch: 3 staff · 2 doctors. Open staff list');
+  expect(deptCard('No department')!.props.accessibilityLabel).toBe('No department: 1 staff · 0 doctors. Open staff list');
+  // People are on the department's own page, not here.
+  expect(staffRow('Dr. Meera Iyer')).toBeNull();
+  expect(screen.getByRole('tab', { name: 'Staff' }).props.accessibilityState).toMatchObject({ selected: true });
+});
+
+test("staff: a department opens its own page: doctors and other staff, filters and search", async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openStaff();
+  await fireEvent.press(await screen.findByLabelText(/^Cardiology, Main branch: /));
+  expect(await screen.findByText('DEPARTMENT STAFF')).toBeTruthy();
+  expect(screen.getByText('3 staff')).toBeTruthy();
+  expect(screen.getByText('3 staff · 2 doctors · Main branch')).toBeTruthy();
+  expect(staffRow('Dr. Meera Iyer')!.props.accessibilityLabel).toBe('Dr. Meera Iyer, doctor, Consultant · Permanent, code EMP001');
+  expect(staffRow('Dr. Ravi Shankar')!.props.accessibilityLabel).toBe('Dr. Ravi Shankar, doctor, Cardiologist · Doctor, code USS0000007');
+  expect(staffRow('Mr. Arjun Das')!.props.accessibilityLabel).toBe('Mr. Arjun Das, Staff Nurse · Contract, code EMP002');
+  expect(staffRow('Ms. Kavya Rao')).toBeNull(); // another department
+
+  await fireEvent.press(screen.getByRole('tab', { name: 'Doctors, 2' }));
+  expect(staffRow('Dr. Meera Iyer')).toBeTruthy();
+  expect(staffRow('Mr. Arjun Das')).toBeNull();
+  await fireEvent.press(screen.getByRole('tab', { name: 'Other staff, 1' }));
+  expect(staffRow('Mr. Arjun Das')).toBeTruthy();
+  expect(staffRow('Dr. Ravi Shankar')).toBeNull();
+  await fireEvent.changeText(screen.getByLabelText('Search staff'), 'meera');
+  expect(screen.getByText('No other staff match “meera”.')).toBeTruthy();
+  await fireEvent.press(screen.getByRole('tab', { name: 'Everyone, 3' }));
+  expect(staffRow('Dr. Meera Iyer')).toBeTruthy();
+  await fireEvent.changeText(screen.getByLabelText('Search staff'), 'uss0000007');
+  expect(staffRow('Dr. Ravi Shankar')).toBeTruthy();
+  expect(staffRow('Dr. Meera Iyer')).toBeNull();
+  await fireEvent.press(screen.getByLabelText('Clear search'));
+  expect(staffRow('Dr. Meera Iyer')).toBeTruthy();
+
+  await fireEvent.press(screen.getByLabelText('Back'));
+  expect(await screen.findByText('STAFF BY DEPARTMENT')).toBeTruthy();
+});
+
+test('staff: search finds anyone across departments; no match; clear', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openStaff();
+  await screen.findByText('6 staff');
+  const search = screen.getByLabelText('Search staff');
+
+  await fireEvent.changeText(search, '  NURSE ');
+  expect(staffRow('Mr. Arjun Das')).toBeTruthy();
+  expect(staffRow('Dr. Meera Iyer')).toBeNull();
+  expect(screen.getByText('1 of 6 shown')).toBeTruthy();
+  expect(screen.queryByText('Orthopaedics')).toBeNull(); // departments with nobody left are hidden
+
+  await fireEvent.changeText(search, 'emp010');
+  expect(staffRow('Ms. Kavya Rao')).toBeTruthy();
+  await fireEvent.changeText(search, 'contract');
+  expect(screen.getByText('2 of 6 shown')).toBeTruthy();
+  await fireEvent.changeText(search, 'doctor');
+  expect(screen.getByText('2 of 6 shown')).toBeTruthy();
+  // A department name shows its whole department.
+  await fireEvent.changeText(search, 'cardio');
+  expect(screen.getByText('3 of 6 shown')).toBeTruthy();
+
+  await fireEvent.changeText(search, 'zzz');
+  expect(screen.getByText('No staff match “zzz”.')).toBeTruthy();
+  await fireEvent.press(screen.getByLabelText('Clear search'));
+  expect(screen.queryByText(/ of 6 shown/)).toBeNull();
+  expect(deptCard('Cardiology')).toBeTruthy();
+  // Searches are on the phone: no extra requests.
+  expect(calls('/management/insights/staff')).toHaveLength(1);
+});
+
+test('staff: changing branch reloads that branch only', async () => {
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openStaff();
+  await screen.findByText('6 staff');
+  await fireEvent.press(screen.getByLabelText('Branch: All branches. Change branch'));
+  await fireEvent.press(await screen.findByText('City branch'));
+  await waitFor(() => expect(calls('/management/insights/staff').at(-1)!.query).toEqual({ branchId: 'b2' }));
+  expect(await screen.findByText('1 staff')).toBeTruthy();
+  expect(screen.getAllByLabelText(/Open staff list$/).map((c) => c.props.accessibilityLabel)).toEqual(['Emergency: 1 staff · 0 doctors. Open staff list']);
+});
+
+test('staff: Level 2 sees only their own department', async () => {
+  srv.users.find((u) => u.login === 'newmd')!.totp = true;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice('newmd');
+  await screen.findByLabelText(/^OPD visits:/);
+  await openStaff();
+  expect(await screen.findByText('3 staff')).toBeTruthy();
+  expect(screen.getAllByLabelText(/Open staff list$/)).toHaveLength(1);
+  expect(deptCard('Cardiology')).toBeTruthy();
+});
+
+test('staff: a server error shows Retry, which loads the list', async () => {
+  srv.staffFail = 1;
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openStaff();
+  await fireEvent.press(await screen.findByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('6 staff')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+});
+
+test('staff: nobody in Employee Master and no doctors', async () => {
+  srv.staff = [];
+  await launch();
+  await createPinAndReachLogin();
+  await signInNewDevice();
+  await openStaff();
+  expect(await screen.findByText('No active staff or doctors for All branches.')).toBeTruthy();
+  expect(screen.queryByLabelText('Search staff')).toBeNull();
 });

@@ -49,11 +49,30 @@
           "faceIDPermission": "Medvel uses Face ID to unlock the app."
         }
       ],
+      [
+        "expo-notifications",
+        {
+          "color": "#0F766E",
+          "defaultChannel": "alerts"
+        }
+      ],
       "./plugins/withAndroidRecentsPrivacy.js"
     ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
-    }
+    },
+    "extra": {
+      "allowHttp": false,
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "35744c81-0764-4a26-aeca-42c4ef7d0e1a"
+      }
+    },
+    "owner": "harsha.janga"
   }
 }

@@ -15,6 +15,24 @@ export function insecureApiUrlProblem(url: string, opts: { isDev: boolean; allow
   return `The server address (${url}) must start with https://. Phones block plain http in release builds.`;
 }
 
+/**
+ * MA-AUTH-07: where "Update the app" sends the user when the server refuses this
+ * version. Opened only when the user taps it (no silent update). Android defaults to
+ * the Play Store page of the app's package; iOS needs EXPO_PUBLIC_UPDATE_URL_IOS
+ * (the App Store link). null = no link: the screen tells the user to update instead.
+ */
+export function updateUrl(platform: string, env: { android?: string; ios?: string }, androidPackage?: string | null): string | null {
+  const pick = (v?: string) => {
+    const t = (v ?? '').trim();
+    return /^(https:\/\/|market:\/\/|itms-apps:\/\/)/i.test(t) ? t : null;
+  };
+  if (platform === 'android') return pick(env.android) ?? (androidPackage ? `https://play.google.com/store/apps/details?id=${encodeURIComponent(androidPackage)}` : null);
+  if (platform === 'ios') return pick(env.ios);
+  return null;
+}
+
+export const UPDATE_URL_ENV = { android: process.env.EXPO_PUBLIC_UPDATE_URL_ANDROID, ios: process.env.EXPO_PUBLIC_UPDATE_URL_IOS };
+
 /** Which hospital-system adapter to use (src/backend/index.ts). */
 export const BACKEND_ID = (process.env.EXPO_PUBLIC_BACKEND ?? 'medvel').trim() || 'medvel';
 

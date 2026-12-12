@@ -2,17 +2,18 @@ import Constants from 'expo-constants';
 import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { useEffect, useSyncExternalStore } from 'react';
+import { Linking, Platform, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { LockScreen } from '@/components/LockScreen';
 import { PrivacyCover } from '@/components/PrivacyCover';
+import { PushAlertsBridge } from '@/components/PushAlertsBridge';
 import { StatusScreen } from '@/components/StatusScreen';
-import { API_URL, insecureApiUrlProblem } from '@/config';
+import { API_URL, UPDATE_URL_ENV, insecureApiUrlProblem, updateUrl } from '@/config';
 import { InsightsProvider } from '@/insights/InsightsProvider';
 import { SecurityProvider, useSecurity } from '@/security/SecurityProvider';
-import { applyScreenshotDecision, decideScreenshots, loadSavedPolicy, savePolicy } from '@/security/screenshotPolicy';
+import { applyScreenshotDecision, decideScreenshots, loadPersonalChoice, loadSavedPolicy, savePolicy, screenshotState } from '@/security/screenshotPolicy';
 import { SessionProvider, useSession } from '@/session/SessionProvider';
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
@@ -56,23 +57,31 @@ function Gate() {
     if (security.status === 'unlocked' && status === 'idle') void session.checkSession();
   }, [security.status, status, session]);
 
-  // MA-AUTH-06: screenshots follow the hospital's setting from the backend; allowed when there is none.
-  // The last known setting is applied first (also offline), then refreshed from the server.
+  // MA-AUTH-06: screenshots follow the hospital's setting from the backend, or the user's own
+  // choice in Settings; allowed when neither blocks them. The last known hospital setting is
+  // applied first (also offline), then refreshed from the server.
+  const shots = useSyncExternalStore(screenshotState.subscribe, screenshotState.get);
+  useEffect(() => {
+    void applyScreenshotDecision(signedIn && cacheOwner ? decideScreenshots({ blockScreenshots: shots.hospital }, shots.personal) : decideScreenshots(null));
+    // ownerKey stands in for cacheOwner.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signedIn, ownerKey, shots.hospital, shots.personal]);
   useEffect(() => {
     let active = true;
     if (!signedIn || !cacheOwner) {
-      void applyScreenshotDecision(decideScreenshots(null));
+      screenshotState.set({ hospital: null, personal: false });
       return;
     }
     const owner = cacheOwner;
     (async () => {
-      const saved = await loadSavedPolicy(owner);
-      if (active && saved) await applyScreenshotDecision(decideScreenshots(saved));
+      const [saved, personal] = await Promise.all([loadSavedPolicy(owner), loadPersonalChoice(owner)]);
+      if (!active) return;
+      screenshotState.set({ hospital: saved?.blockScreenshots ?? null, personal });
       if (status !== 'signed-in') return;
       try {
         const policy = await backend.getSecurityPolicy();
         if (!active) return;
-        await applyScreenshotDecision(decideScreenshots(policy));
+        screenshotState.set({ hospital: policy.blockScreenshots });
         await savePolicy(owner, policy);
       } catch {
         // Keep the saved setting.
@@ -101,10 +110,24 @@ function Gate() {
     overlay = <LockScreen />;
   } else if (status === 'idle' || status === 'checking') {
     overlay = <StatusScreen title="Checking your sign-in" busy />;
-  } else if (status === 'unreachable' || status === 'blocked') {
+  } else if (status === 'blocked') {
+    // MA-AUTH-07: nothing installs by itself; the store opens only when the user taps.
+    const storeUrl = updateUrl(Platform.OS, UPDATE_URL_ENV, Constants.expoConfig?.android?.package);
     overlay = (
       <StatusScreen
-        title={status === 'blocked' ? 'App version not supported' : `Can't reach ${backend.displayName}`}
+        title="Update needed"
+        message={`${session.checkError ?? 'This version of the app is no longer supported.'}${storeUrl ? '' : ' Install the latest version from your app store or your IT team.'}`}
+        actions={[
+          ...(storeUrl ? [{ label: 'Update the app', onPress: () => void Linking.openURL(storeUrl).catch(() => undefined) }] : []),
+          { label: 'Try again', kind: 'secondary' as const, onPress: () => void session.checkSession() },
+          { label: 'Sign out', kind: 'secondary' as const, onPress: () => void session.signOut() },
+        ]}
+      />
+    );
+  } else if (status === 'unreachable') {
+    overlay = (
+      <StatusScreen
+        title={`Can't reach ${backend.displayName}`}
         message={session.checkError ?? undefined}
         actions={[
           { label: 'Try again', onPress: () => void session.checkSession() },
@@ -127,6 +150,8 @@ function Gate() {
             <Stack.Screen name="index" />
             <Stack.Screen name="leaderboard" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="ai-summary" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="staff" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="staff-department/[department]" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="figure/[key]" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="notifications" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
@@ -139,6 +164,7 @@ function Gate() {
         </Stack>
       </View>
       {overlay ? <View style={StyleSheet.absoluteFill}>{overlay}</View> : null}
+      <PushAlertsBridge ready={signedIn && !covered} />
       {!security.appActive ? <PrivacyCover /> : null}
     </View>
   );

@@ -420,6 +420,53 @@ describe('alerts and settings', () => {
     assert.deepEqual([b.total, b.onBills, b.other], [1000, 900, 100]);
     assert.deepEqual(b.bills[0], { id: 'i1', billNumber: 'B1', uhid: 'U1', cancelled: false, billDate: '2026-12-10', amount: 900 });
   });
+  test('staff: the adapter asks for the staff list of the chosen branch and maps it', async () => {
+    const dir = { updatedAt: '2026-12-12T05:00:00.000Z', total: 1, departments: [{ id: 'd1', name: 'Cardiology', branchName: 'Main', staff: [{ id: 'e1', code: 'E1', name: 'A B', designation: null, type: null }] }] };
+    let status = 200;
+    const f = fakeFetch(() => (status === 200 ? json(200, dir) : json(status, { error: 'Insufficient permissions' })));
+    const be = createMedvelBackend({ http: client(f.impl, staticAuth('t')) });
+    // An API without doctor fields: nobody is marked as a doctor; counts come from the list.
+    assert.deepEqual(await be.getStaff(null), { ...dir, doctors: 0, departments: [{ ...dir.departments[0], doctors: 0, staff: [{ ...dir.departments[0].staff[0], doctor: false }] }] });
+    assert.match(f.calls[0].url, /^https:\/\/api\.test\/management\/insights\/staff\??$/); // no branch: every branch in view
+    await be.getStaff('b2');
+    assert.equal(f.calls[1].url, 'https://api.test/management/insights/staff?branchId=b2');
+    status = 403;
+    await assert.rejects(be.getStaff(null));
+  });
+  test('push: the adapter registers this phone for alerts; older APIs without added alerts or a screenshot setting still work', async () => {
+    let rulesStatus = 404;
+    let policyStatus = 404;
+    const f = fakeFetch((c) =>
+      c.url.includes('/push-device')
+        ? json(200, { id: 'p1' })
+        : c.url.includes('/rules')
+          ? rulesStatus === 200
+            ? json(200, { rules: [], kinds: ['BILL_ABOVE'], wards: [] })
+            : json(rulesStatus, { error: 'x' })
+          : policyStatus === 200
+            ? json(200, { blockScreenshots: true })
+            : json(policyStatus, { error: 'x' }),
+    );
+    const be = createMedvelBackend({ http: client(f.impl, staticAuth('t')) });
+    assert.equal(be.capabilities.pushAlerts, true);
+    await be.registerPushDevice({ deviceId: 'dev-12345678', platform: 'android', token: 'fcm-abc' });
+    assert.equal(f.calls[0].url, 'https://api.test/management/alerts/push-device');
+    assert.equal(f.calls[0].init.method, 'PUT');
+    assert.deepEqual(JSON.parse(String(f.calls[0].init.body)), { deviceId: 'dev-12345678', platform: 'android', token: 'fcm-abc' });
+    // No added alerts on this API: only the built-in ones are offered.
+    assert.deepEqual(await be.listAlertRules(), { rules: [], kinds: [], wards: [] });
+    rulesStatus = 200;
+    assert.deepEqual((await be.listAlertRules()).kinds, ['bill_above']);
+    // A real failure is shown, not hidden as "none".
+    rulesStatus = 500;
+    await assert.rejects(be.listAlertRules());
+    // Screenshot setting: none on this API; the hospital's when there is one; errors keep the saved one.
+    assert.deepEqual(await be.getSecurityPolicy(), { blockScreenshots: null });
+    policyStatus = 200;
+    assert.deepEqual(await be.getSecurityPolicy(), { blockScreenshots: true });
+    policyStatus = 500;
+    await assert.rejects(be.getSecurityPolicy());
+  });
   test('the adapter adds, changes and removes alerts, and asks for targets and bills', async () => {
     const f = fakeFetch((c) =>
       c.url.includes('/rules') && c.init.method === 'DELETE'

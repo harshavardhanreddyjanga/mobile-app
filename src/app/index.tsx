@@ -6,10 +6,10 @@ import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'r
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ApiError, isTransient } from '@/api/client';
-import type { AppAlert, FigureKey, HomeTile, Targets } from '@/backend/types';
+import type { AppAlert, FigureKey, HomeTile } from '@/backend/types';
 import { clearSnapshotCache, loadSnapshot, saveSnapshot, type SavedHome } from '@/cache/snapshotCache';
 import { Ring } from '@/components/insights/charts';
-import { BellButton, BranchPill, BranchSheet, ChangeChip, IconBadge, Notice, SectionHeader, TabBar, type IconName } from '@/components/insights/ui';
+import { BellButton, BranchPill, BranchSheet, ChangeChip, IconBadge, Loading, Notice, SectionHeader, TabBar, type IconName } from '@/components/insights/ui';
 import { Logo } from '@/components/Logo';
 import { alertIcon } from '@/insights/alertIcons';
 import { FIGURES, SMALL_TILES } from '@/insights/catalogue';
@@ -21,8 +21,8 @@ import { useSession } from '@/session/SessionProvider';
 import { colors, palette } from '@/theme';
 
 /**
- * Home (MA-HOME-01..04): what needs attention and targets first, then
- * patients, beds and today's money, each against the same weekday last week
+ * Home (MA-HOME-01..04): what needs attention, then today's money (billed,
+ * collected, dues), patients and beds, each against the same weekday last week
  * up to the same time. Shown from the encrypted cache at once, then refreshed (NFR-02);
  * offline, the last figures stay visible with their time (NFR-05). The
  * backend decides access: a refused request shows a message, never figures.
@@ -47,7 +47,7 @@ export default function HomeScreen() {
     (d: SavedHome): SavedHome => ({
       ...d,
       home: { ...d.home, tiles: d.home.tiles.filter((t) => !hidden.includes(t.figure)) },
-      targets: hidden.includes('billed') ? null : (d.targets ?? null),
+      targets: null,
     }),
     [hidden],
   );
@@ -56,16 +56,14 @@ export default function HomeScreen() {
     async (isActive: () => boolean) => {
       if (!cacheOwner) return;
       try {
-        const [home, beds, alerts, targets] = await Promise.all([
+        const [home, beds, alerts] = await Promise.all([
           backend.getHomeFigures(branchId),
           backend.getBedsNow(branchId).catch(() => null),
           refreshAlerts(),
-          // Targets are money: not asked for when the user may not see it.
-          !hidden.includes('billed') ? backend.getTargets(branchId).catch(() => null) : Promise.resolve(null),
         ]);
         if (!isActive()) return;
         // Figures this user must not see are dropped before they are shown or saved.
-        const data = strip({ branchId, home, beds, alerts: alerts ?? [], targets });
+        const data = strip({ branchId, home, beds, alerts: alerts ?? [], targets: null });
         const savedAt = Date.now();
         setShown({ data, source: 'live', savedAt });
         setProblem(null);
@@ -113,8 +111,10 @@ export default function HomeScreen() {
 
   usePeriodicRefresh(() => { void fetchLive(() => true); }, status === 'signed-in');
 
+  // Pull down: ask the server to bring today's figures up to date first, then load them.
   const onRefresh = async () => {
     setRefreshing(true);
+    await backend.refreshNow().catch(() => undefined);
     await fetchLive(() => true);
     setRefreshing(false);
   };
@@ -154,7 +154,7 @@ export default function HomeScreen() {
             <Text style={st.h1}>Today{today ? `, ${dayLabel(today)}` : ''}</Text>
             <Text style={st.sub}>
               {home?.refreshedAt
-                ? `Updated ${home.upTo ?? timeOf(home.refreshedAt)} · refreshes every 15 minutes`
+                ? `Updated ${timeOf(home.refreshedAt)} · pull down to update`
                 : loading
                   ? 'Loading…'
                   : home
@@ -193,7 +193,12 @@ export default function HomeScreen() {
 
           {home ? (
             <>
-              {data?.targets ? <TargetsCard targets={data.targets} /> : null}
+              {anyMoney ? (
+                <>
+                  <SectionHeader title="Revenue today" note={vsText} />
+                  <MoneyTiles billed={tile('billed')} collected={tile('collected')} outstanding={tile('outstanding')} vsText={vsText} />
+                </>
+              ) : null}
 
               <SectionHeader title="Patients" note={vsText} />
               <View style={st.grid}>
@@ -207,17 +212,6 @@ export default function HomeScreen() {
               <SectionHeader title="Beds" note={`Right now · ${ins.branchName}`} />
               <BedsCard data={data!} />
 
-              {anyMoney ? (
-                <>
-                  <SectionHeader title="Revenue today" note={home.upTo ? `Up to ${home.upTo}` : undefined} />
-                  <MoneyTiles billed={tile('billed')} collected={tile('collected')} outstanding={tile('outstanding')} vsText={vsText} />
-                </>
-              ) : (
-                <View style={st.lock} accessibilityRole="text">
-                  <Ionicons name="lock-closed-outline" size={18} color={colors.muted} />
-                  <Text style={st.lockText}>Revenue, collections and dues aren&apos;t part of your access. A super admin can change this.</Text>
-                </View>
-              )}
             </>
           ) : problem?.kind === 'denied' ? (
             <Notice icon="lock-closed-outline" text="Your account is not allowed to see the management figures. Ask your hospital administrator if you need them." />
@@ -226,7 +220,7 @@ export default function HomeScreen() {
           ) : status === 'offline' ? (
             <Notice icon="cloud-offline-outline" text={`Offline, and no saved figures on this phone. Try again when ${backend.displayName} can be reached.`} onRetry={onRefresh} />
           ) : (
-            <Notice icon="hourglass-outline" text="Loading figures…" />
+            <Loading text="Loading figures…" />
           )}
 
           <Text style={st.fine}>
@@ -288,67 +282,6 @@ function AttentionCard({ alert }: { alert: AppAlert }) {
         {alert.body}
       </Text>
     </Pressable>
-  );
-}
-
-const TARGET_LABEL: Record<Targets['rows'][number]['key'], string> = {
-  billed_today: 'Billing today',
-  collected_today: 'Collections today',
-  billed_month: 'Billing this month',
-};
-
-/** Billing and collections against the revenue target, with a marker for where a usual day is by now. */
-function TargetsCard({ targets }: { targets: Targets }) {
-  if (!targets.available) {
-    return (
-      <View style={st.card}>
-        <Text style={st.cardTitle}>Targets</Text>
-        <Text style={st.tgSmall}>{targets.reason}</Text>
-      </View>
-    );
-  }
-  return (
-    <View style={[st.card, { gap: 14 }]}>
-      <View style={st.row}>
-        <Text style={st.cardTitle}>Targets</Text>
-        <View style={[st.row, { gap: 6 }]}>
-          <View style={st.marker} />
-          <Text style={st.tgSmall}>where you should be by now</Text>
-        </View>
-      </View>
-      {targets.rows.map((r) => {
-        const share = r.target > 0 ? r.actual / r.target : 0;
-        const expected = r.expectedShare;
-        const ahead = expected == null || share >= expected;
-        const gap = expected == null ? null : Math.abs(r.actual - r.target * expected);
-        const tone = ahead ? colors.brandText : '#b45309';
-        const words = gap == null ? '' : `${ahead ? 'Ahead of' : 'Behind'} pace by ${formatInr(gap)}`;
-        return (
-          <Pressable
-            key={r.key}
-            onPress={() => router.push({ pathname: '/figure/[key]', params: { key: r.figure, period: r.period } })}
-            accessibilityRole="button"
-            accessibilityLabel={`${TARGET_LABEL[r.key]}: ${formatInr(r.actual)} of ${formatInr(r.target)}, ${Math.round(share * 100)}% of target${words ? `. ${words}` : ''}. Open details`}
-            style={({ pressed }) => [{ gap: 6 }, pressed && { opacity: 0.7 }]}>
-            <View style={st.row}>
-              <Text style={st.tgLabel}>{TARGET_LABEL[r.key]}</Text>
-              <Text style={st.tgSmall}>
-                <Text style={st.tgValue}>{formatInr(r.actual)}</Text> of {formatInr(r.target)}
-              </Text>
-            </View>
-            <View style={st.tgBar}>
-              <View style={[st.tgFill, { width: `${Math.min(100, share * 100).toFixed(1)}%` as `${number}%`, backgroundColor: ahead ? colors.brand : '#f59e0b' }]} />
-              {expected != null ? <View style={[st.tgMark, { left: `${(expected * 100).toFixed(1)}%` as `${number}%` }]} /> : null}
-            </View>
-            <View style={st.row}>
-              <Text style={st.tgSmall}>{`${Math.round(share * 100)}% of target`}</Text>
-              {words ? <Text style={[st.tgSmall, { color: tone, fontWeight: '600' }]}>{`${ahead ? '▲' : '▼'} ${words}`}</Text> : null}
-            </View>
-          </Pressable>
-        );
-      })}
-      {targets.scopeLabel ? <Text style={st.tgSmall}>{`Monthly revenue target: ${targets.scopeLabel.toLowerCase()}. Collections use the same target.`}</Text> : null}
-    </View>
   );
 }
 
@@ -542,8 +475,6 @@ const st = StyleSheet.create({
   tileLabel: { fontSize: 11, fontWeight: '700', letterSpacing: 0.8, marginTop: 10 },
   tileValue: { fontSize: 28, lineHeight: 34, fontWeight: '700', color: colors.text },
   tileSub: { fontSize: 12, color: colors.muted },
-  lock: { flexDirection: 'row', gap: 12, padding: 14, backgroundColor: colors.card, borderRadius: 16, borderWidth: 1, borderColor: colors.border, marginTop: 8 },
-  lockText: { flex: 1, fontSize: 13.5, lineHeight: 20, color: colors.label },
   beds: { flexDirection: 'row', alignItems: 'center', gap: 18, backgroundColor: colors.card, borderRadius: 18, borderWidth: 1, borderColor: colors.border, padding: 16 },
   bedsTop: { borderBottomWidth: 1, borderBottomColor: colors.subtle, paddingBottom: 6 },
   bedsTopLabel: { fontSize: 12, fontWeight: '600', color: colors.muted },
@@ -553,13 +484,6 @@ const st = StyleSheet.create({
   bedsKey: { flex: 1, fontSize: 13, color: colors.text },
   bedsVal: { fontSize: 13, fontWeight: '700', color: colors.text },
   card: { backgroundColor: colors.card, borderRadius: 18, borderWidth: 1, borderColor: colors.border, padding: 16, gap: 6 },
-  cardTitle: { fontSize: 16, fontWeight: '700', color: colors.text },
   marker: { width: 2, height: 12, backgroundColor: palette.ink900, borderRadius: 1 },
-  tgLabel: { fontSize: 13.5, fontWeight: '600', color: colors.text },
-  tgValue: { fontSize: 14, fontWeight: '700', color: colors.text },
-  tgSmall: { fontSize: 12, color: colors.muted },
-  tgBar: { height: 10, borderRadius: 5, backgroundColor: palette.ink100, justifyContent: 'center' },
-  tgFill: { position: 'absolute', left: 0, top: 0, bottom: 0, borderRadius: 5 },
-  tgMark: { position: 'absolute', top: -4, bottom: -4, width: 2, marginLeft: -1, backgroundColor: palette.ink900, borderRadius: 1 },
   fine: { fontSize: 11.5, color: colors.faint, textAlign: 'center', lineHeight: 16, marginTop: 8 },
 });
