@@ -456,6 +456,148 @@ export interface BillsQuery extends FigureScope {
   part?: BillPart;
 }
 
+/** Phase 2 screens: a period (or dates) and what to compare with. */
+export interface ServicesQuery extends FigureScope {
+  period?: PeriodType;
+  offset?: number;
+  from?: string;
+  to?: string;
+  compare: 'previous' | 'last_year';
+}
+
+/** A figure and the same figure for the comparison period (null when not compared or not shown). */
+export interface Compared {
+  value: number | null;
+  compare: number | null;
+}
+
+interface ServicesHeader {
+  from: string;
+  to: string;
+  compareFrom: string | null;
+  compareTo: string | null;
+  /** Today's figures are up to this time ("10:45"), when the period includes today. */
+  upTo: string | null;
+  refreshedAt: string | null;
+  /** false for users who see no money (Level 2): money fields are null. */
+  money: boolean;
+}
+
+/** Theatre (MA-OT-01). Money in rupees. */
+export interface TheatreReport extends ServicesHeader {
+  scheduled: Compared;
+  done: Compared;
+  cancelled: Compared;
+  cancelReasons: { reason: string; count: number }[];
+  cancellations: { bookingNumber: string; surgeryAt: string; theatre: string; reason: string | null }[];
+  /** null when not shown (theatres are shared: whole hospital only). */
+  utilisation: { theatre: string; bookedMinutes: number; availableMinutes: number; percent: number | null }[] | null;
+  utilisationNote: string | null;
+  revenue: Compared;
+}
+
+export interface DiagnosticsPart {
+  tests: Compared;
+  orders: number;
+  reported: number;
+  pending: number;
+  medianMinutes: number | null;
+  averageMinutes: number | null;
+  compareMedianMinutes: number | null;
+  /** Share of reported orders within the test's standard turnaround time. */
+  withinStandardPercent: number | null;
+  ordersWithStandard: number;
+  revenue: Compared;
+}
+
+/** Lab and radiology (MA-DX-01). */
+export interface DiagnosticsReport extends ServicesHeader {
+  lab: DiagnosticsPart;
+  radiology: DiagnosticsPart;
+}
+
+/** Pharmacy (MA-PH-01). Money in rupees; null for Level 2. */
+export interface PharmacyReport extends ServicesHeader {
+  sales: { op: number | null; ip: number | null; returns: number | null; net: Compared; margin: Compared; marginPercent: number | null; bills: Compared };
+  purchase: Compared;
+  stock: { value: number | null; valueComplete: boolean; nearExpiryDays: number; nearExpiryBatches: number; expiredBatches: number; outOfStockItems: number; lowStockItems: number };
+  nearExpiry: { item: string; batch: string; expiry: string; quantity: number }[];
+  outOfStock: string[];
+}
+
+/** Where patients come from (MA-VOL-04). */
+export interface ReferralsReport extends ServicesHeader {
+  visits: Compared;
+  sources: { key: string; label: string; value: number; compare: number | null; share: number | null }[];
+  referringDoctors: { name: string; source: string; visits: number }[];
+}
+
+export interface AgeingRow {
+  total: number;
+  bills: number;
+  buckets: { key: string; label: string; amount: number; bills: number }[];
+}
+
+/** Outstanding dues by age of bill (MA-DUE-04). Money in rupees. */
+export interface AgeingReport {
+  date: string;
+  refreshedAt: string | null;
+  buckets: { key: string; label: string; min: number; max: number | null }[];
+  total: AgeingRow;
+  categories: (AgeingRow & { key: string; label: string })[];
+  payers: (AgeingRow & { category: string; categoryLabel: string; payer: string })[];
+}
+
+export interface TargetLine {
+  label: string;
+  target: number;
+  actual: number;
+  /** actual ÷ target (1 = reached); null without a target. */
+  share: number | null;
+}
+
+/** A patient volume against its monthly targets (BE-06). Amounts are counts. */
+export interface VolumeTargets {
+  /** opd, registrations, admissions, discharges, er or surgeries. */
+  metric: string;
+  label: string;
+  overall: TargetLine | null;
+  branches: (TargetLine & { branchId: string })[];
+  departments: (TargetLine & { departmentId: string })[];
+}
+
+/** Billed revenue (in rupees) and patient volumes against the month's targets (MA-REV-06, BE-06). */
+export interface MonthTargets {
+  month: string;
+  from: string;
+  to: string;
+  current: boolean;
+  daysInMonth: number;
+  daysElapsed: number;
+  /** Where an even pace through the month would be by now (1 for a past month). */
+  expectedShare: number;
+  upTo: string | null;
+  refreshedAt: string | null;
+  available: boolean;
+  reason: string | null;
+  overall: TargetLine | null;
+  actual: number;
+  /** Each branch in view with a billed-revenue target, when more than one branch is in view. */
+  branches: (TargetLine & { branchId: string })[];
+  departments: (TargetLine & { departmentId: string })[];
+  /** Patient volumes that have a target for what the user sees. */
+  volumes: VolumeTargets[];
+}
+
+/** What a shared PDF covered, for the audit log (MA-SH-01). */
+export interface ShareRecord {
+  screen: string;
+  from: string;
+  to: string;
+  branchId: string | null;
+  asOf: string;
+}
+
 /** Settings the hospital controls. null = the backend has no such setting. */
 export interface SecurityPolicy {
   blockScreenshots: boolean | null;
@@ -555,7 +697,16 @@ export interface Backend {
   getBedsNow(branchId: string | null): Promise<BedsNow>;
   /** Active staff by department, within the user's access (Level 2: own department). */
   getStaff(branchId: string | null): Promise<StaffDirectory>;
-  getOpenDues(query: FigureScope & { sort: 'amount' | 'age'; limit: number }): Promise<OpenDue[]>;
+  /** Largest (or oldest) open bills; optionally one age range or payer of the ageing view. */
+  getOpenDues(query: FigureScope & { sort: 'amount' | 'age'; limit: number; minAgeDays?: number; maxAgeDays?: number; payerCategory?: string; payer?: string }): Promise<OpenDue[]>;
+  getTheatre(query: ServicesQuery): Promise<TheatreReport>;
+  getDiagnostics(query: ServicesQuery): Promise<DiagnosticsReport>;
+  getPharmacy(query: ServicesQuery): Promise<PharmacyReport>;
+  getReferrals(query: ServicesQuery): Promise<ReferralsReport>;
+  getDuesAgeing(scope: FigureScope): Promise<AgeingReport>;
+  getMonthTargets(query: { branchId: string | null; offset: number }): Promise<MonthTargets>;
+  /** Records a shared PDF in the audit log; sharing must not go ahead if this fails. */
+  recordShare(record: ShareRecord): Promise<void>;
   getFilterOptions(branchId: string | null): Promise<FilterOptions>;
 
   getTargets(branchId: string | null): Promise<Targets>;

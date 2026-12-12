@@ -1,3 +1,4 @@
+import { connectivity } from '@/api/connectivity';
 import { ApiError, createApiClient } from '@/api/client';
 import { backendDefinition } from '@/backend';
 import { AuthError, type SessionGrant } from '@/backend/types';
@@ -46,6 +47,7 @@ export const http = createApiClient({
   baseUrl: API_URL,
   timeoutMs: REQUEST_TIMEOUT_MS,
   serverName: definition.displayName,
+  onReachability: (reachable) => connectivity.report(reachable),
   defaultHeaders: () => definition.requestHeaders(appVersion()),
   auth: {
     getAccessToken: () => tokens.getAccessToken(),
