@@ -1,6 +1,6 @@
 import { connectivity } from '@/api/connectivity';
 import { ApiError, createApiClient } from '@/api/client';
-import { backendDefinition } from '@/backend';
+import { backendDefinition, versionedApiUrl } from '@/backend';
 import { AuthError, type SessionGrant } from '@/backend/types';
 import { API_URL, APP_ACCESS_ROLES, BACKEND_ID, HIDDEN_METRICS_BY_ROLE, REQUEST_TIMEOUT_MS } from '@/config';
 import { appVersion, deviceIdentity } from '@/device/identity';
@@ -44,7 +44,7 @@ export const tokens = createTokenManager({
 });
 
 export const http = createApiClient({
-  baseUrl: API_URL,
+  baseUrl: versionedApiUrl(API_URL, definition.apiVersionPath),
   timeoutMs: REQUEST_TIMEOUT_MS,
   serverName: definition.displayName,
   onReachability: (reachable) => connectivity.report(reachable),

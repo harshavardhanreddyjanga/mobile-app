@@ -183,6 +183,7 @@ function Gate() {
             <Stack.Screen name="notifications" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="alert/[id]" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="daily-summary" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="audit-log" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="devices" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="manage-users" options={{ animation: 'slide_from_right' }} />
@@ -190,6 +191,7 @@ function Gate() {
             <Stack.Screen name="diagnostics" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="pharmacy" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="referrals" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="feedback" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="dues-ageing" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="targets" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="home-layout" options={{ animation: 'slide_from_right' }} />

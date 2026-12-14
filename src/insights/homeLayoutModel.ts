@@ -21,7 +21,8 @@ export type HomeTileKey =
   | 'beds'
   | 'theatre'
   | 'diagnostics'
-  | 'pharmacy';
+  | 'pharmacy'
+  | 'feedback';
 
 export interface HomeLayout {
   sections: HomeSection[];
@@ -54,6 +55,7 @@ export const TILE_LABELS: Record<HomeTileKey, string> = {
   theatre: 'Operation theatre',
   diagnostics: 'Lab & radiology',
   pharmacy: 'Pharmacy',
+  feedback: 'Patient feedback',
 };
 
 export const DEFAULT_LAYOUT: HomeLayout = {
@@ -63,7 +65,7 @@ export const DEFAULT_LAYOUT: HomeLayout = {
     targets: ['targets'],
     patients: ['opd', 'inpatients', 'registrations', 'admissions', 'discharges', 'er', 'surgeries', 'conversion'],
     beds: ['beds'],
-    services: ['theatre', 'diagnostics', 'pharmacy'],
+    services: ['theatre', 'diagnostics', 'pharmacy', 'feedback'],
   },
   hidden: [],
 };

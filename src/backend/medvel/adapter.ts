@@ -26,6 +26,7 @@ import { ApiError, type ApiClient } from '../../api/client';
 import {
   type AppAlert,
   type AppUser,
+  type AuditPage,
   type AuthenticatorEnrollment,
   type Backend,
   type Credentials,
@@ -39,7 +40,7 @@ import type { MedvelDeviceSessionDto, MedvelMobileAuthResponse, MedvelTotpSetupR
 import {
   fromPreferencesPatch,
   toAppAlert,
-  toAlertDetails, toDailySummary, type MedvelDailySummaryDto,
+  toAlertDetails, toBranchCompare, toDailySummary, type MedvelBranchCompareDto, type MedvelDailySummaryDto,
   type MedvelAlertDetailsDto,
   toBedsNow,
   toBranchAccess,
@@ -59,12 +60,14 @@ import {
   toDiagnosticsReport,
   toPharmacyReport,
   toReferralsReport,
+  toFeedbackReport,
   toAgeingReport,
   toMonthTargets,
   type MedvelTheatreDto,
   type MedvelDiagnosticsDto,
   type MedvelPharmacyDto,
   type MedvelReferralsDto,
+  type MedvelFeedbackDto,
   type MedvelAgeingDto,
   type MedvelMonthTargetsDto,
   type MedvelWardsDto,
@@ -84,14 +87,16 @@ import {
 import { mapLoginError, mapRefreshError, mapTotpError, medvelRoleLabel, toAppUser, toDeviceSession, toSessionGrant } from './mappers';
 
 /** Roles that get the management app by default. Override with EXPO_PUBLIC_APP_ACCESS_ROLES. */
-export const DEFAULT_APP_ACCESS_ROLES = ['MANAGEMENT_LEVEL_1', 'MANAGEMENT_LEVEL_2', 'SUPER_ADMIN'];
+export const DEFAULT_APP_ACCESS_ROLES = ['MANAGEMENT_LEVEL_1', 'MANAGEMENT_LEVEL_2', 'MANAGEMENT_LEVEL_3', 'MANAGEMENT_LEVEL_4', 'SUPER_ADMIN'];
 
 /**
- * Figures hidden per role. Level 2 (department) management does not see
- * revenue, collections or dues. Override with EXPO_PUBLIC_HIDDEN_METRICS.
+ * Figures hidden per role (the API refuses them too). Level 2 (Medical
+ * Director) and Level 4 (Head of Department) see billed revenue but not
+ * collections or dues. Override with EXPO_PUBLIC_HIDDEN_METRICS.
  */
 export const DEFAULT_HIDDEN_METRICS_BY_ROLE: Record<string, FigureKey[]> = {
-  MANAGEMENT_LEVEL_2: ['billed', 'collected', 'outstanding'],
+  MANAGEMENT_LEVEL_2: ['collected', 'outstanding'],
+  MANAGEMENT_LEVEL_4: ['collected', 'outstanding'],
 };
 
 export interface MedvelOptions {
@@ -205,6 +210,8 @@ export function createMedvelBackend({
     hasAppAccess: (user: AppUser) => allowed.has(user.role),
     canManageOtherUsersDevices: (user: AppUser) => user.role === 'SUPER_ADMIN',
     hiddenFigures: (user: AppUser) => hiddenMetricsByRole[user.role] ?? [],
+    canCompareBranches: (user: AppUser) => user.role === 'MANAGEMENT_LEVEL_1',
+    canViewAudit: (user: AppUser) => user.role === 'MANAGEMENT_LEVEL_1',
 
     async listMyDevices() {
       return (await http.request<MedvelDeviceSessionDto[]>('/auth/devices')).map(toDeviceSession);
@@ -291,6 +298,9 @@ export function createMedvelBackend({
     async getReferrals(q) {
       return toReferralsReport(await http.request<MedvelReferralsDto>('/management/insights/referrals', { query: servicesQuery(q) }));
     },
+    async getFeedback(q) {
+      return toFeedbackReport(await http.request<MedvelFeedbackDto>('/management/insights/feedback', { query: servicesQuery(q) }));
+    },
     async getDuesAgeing(q) {
       const { branchId, departmentId } = scopeQuery(q);
       return toAgeingReport(await http.request<MedvelAgeingDto>('/management/insights/dues-ageing', { query: { ...(branchId ? { branchId } : {}), ...(departmentId ? { departmentId } : {}) } }));
@@ -359,6 +369,24 @@ export function createMedvelBackend({
     },
     async getDailySummary(date) {
       return toDailySummary(await http.request<MedvelDailySummaryDto>('/management/alerts/daily-summary', { query: { businessDate: date } }));
+    },
+    async getBranchCompare(q) {
+      const query: Record<string, string> = { branchIds: q.branchIds.join(','), compare: q.compare };
+      if (q.from && q.to) {
+        query.from = q.from;
+        query.to = q.to;
+      } else {
+        query.period = q.period ?? 'day';
+        query.offset = String(q.offset ?? 0);
+      }
+      return toBranchCompare(await http.request<MedvelBranchCompareDto>('/management/insights/branch-compare', { query }));
+    },
+    async getAuditLog(q) {
+      const query: Record<string, string> = { kind: q.kind, limit: String(q.limit ?? 50) };
+      if (q.userId) query.userId = q.userId;
+      if (q.before) query.before = q.before;
+      const page = await http.request<Omit<AuditPage, 'people'> & { people: { id: string; name: string; role: string }[] }>('/management/audit', { query });
+      return { ...page, people: page.people.map((p) => ({ ...p, roleLabel: medvelRoleLabel(p.role) })) };
     },
     async listAlertRules() {
       try {

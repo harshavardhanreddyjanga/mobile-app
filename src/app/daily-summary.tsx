@@ -18,7 +18,7 @@ import { colors } from '@/theme';
 /**
  * The daily summary as it was sent (DAILY-01): billed, collected, OPD,
  * admissions, discharges and occupancy for that day, each against the day
- * before. A fixed snapshot: it does not change after it is sent. Each figure
+ * before up to the same time. A fixed snapshot: it does not change after it is sent. Each figure
  * opens its own screen for that day.
  *   /daily-summary?date=YYYY-MM-DD
  */
@@ -109,7 +109,7 @@ export default function DailySummaryScreen() {
               ))}
             </View>
             <Text style={st.note}>
-              {`As sent${sentAt(shown.summary.createdAt) ? ` at ${sentAt(shown.summary.createdAt)}` : ''}, each against the whole of the day before. Tap a figure for its details.`}
+              {`As sent${sentAt(shown.summary.createdAt) ? ` at ${sentAt(shown.summary.createdAt)}` : ''}, each against the day before up to the same time. Tap a figure for its details.`}
               {moneyHidden ? ' Money figures are not included in your access.' : ''}
             </Text>
           </>

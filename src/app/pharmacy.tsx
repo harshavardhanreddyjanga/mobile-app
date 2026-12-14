@@ -10,8 +10,8 @@ import { useSession } from '@/session/SessionProvider';
 
 /**
  * Pharmacy (MA-PH-01): sales (OP and IP), margin, purchases, stock value,
- * medicines near expiry and out of stock. Level 2 sees counts and stock
- * alerts only; the server returns no money for them.
+ * medicines near expiry and out of stock. Margin, purchases and stock value
+ * need finance access (Levels 1 and 3); the server returns them null otherwise.
  */
 export default function PharmacyScreen() {
   const { backend } = useSession();
@@ -44,8 +44,8 @@ function Body({ d, f }: { d: PharmacyReport; f: FrameState }) {
               <Stat label="In-patient" unit="money" v={{ value: d.sales.ip }} />
               <Stat label="Returns" unit="money" v={{ value: d.sales.returns }} />
               <Stat label="Bills" unit="count" v={d.sales.bills} />
-              <Stat label="Margin" unit="money" v={d.sales.margin} sub={d.sales.marginPercent != null ? `${pctLabel(d.sales.marginPercent)} of net sales` : 'Some costs are not recorded'} />
-              <Stat label="Purchases received" unit="money" v={d.purchase} />
+              {d.finance ? <Stat label="Margin" unit="money" v={d.sales.margin} sub={d.sales.marginPercent != null ? `${pctLabel(d.sales.marginPercent)} of net sales` : 'Some costs are not recorded'} /> : null}
+              {d.finance ? <Stat label="Purchases received" unit="money" v={d.purchase} /> : null}
             </StatGrid>
           </Card>
         </Cell>
@@ -54,7 +54,7 @@ function Body({ d, f }: { d: PharmacyReport; f: FrameState }) {
         <Card>
           <CardLabel>Stock now</CardLabel>
           <StatGrid>
-            {d.money ? <Stat label="Stock value (at cost)" unit="money" v={{ value: s.value }} sub={s.valueComplete ? undefined : 'Some batches have no cost'} /> : null}
+            {d.finance ? <Stat label="Stock value (at cost)" unit="money" v={{ value: s.value }} sub={s.valueComplete ? undefined : 'Some batches have no cost'} /> : null}
             <Stat label={`Expiring in ${s.nearExpiryDays} days`} unit="count" v={{ value: s.nearExpiryBatches }} sub="batches" />
             <Stat label="Expired, still in stock" unit="count" v={{ value: s.expiredBatches }} sub="batches" />
             <Stat label="Out of stock" unit="count" v={{ value: s.outOfStockItems }} sub="medicines" />
@@ -93,9 +93,9 @@ function pdf(d: PharmacyReport, f: FrameState): PdfSection[] {
             ['In-patient', formatValue('money', d.sales.ip)],
             ['Returns', formatValue('money', d.sales.returns)],
             ['Net sales', formatValue('money', d.sales.net.value)],
-            ['Margin', `${formatValue('money', d.sales.margin.value)}${d.sales.marginPercent != null ? ` (${pctLabel(d.sales.marginPercent)})` : ''}`],
+            ...(d.finance ? ([['Margin', `${formatValue('money', d.sales.margin.value)}${d.sales.marginPercent != null ? ` (${pctLabel(d.sales.marginPercent)})` : ''}`]] as [string, string][]) : []),
             ['Bills', formatValue('count', d.sales.bills.value)],
-            ['Purchases received', formatValue('money', d.purchase.value)],
+            ...(d.finance ? ([['Purchases received', formatValue('money', d.purchase.value)]] as [string, string][]) : []),
           ]
         : [['Bills', formatValue('count', d.sales.bills.value)]],
       note: d.upTo ? partialNote(f.period, f.compare, d.from, d.to, d.upTo) : undefined,
@@ -103,7 +103,7 @@ function pdf(d: PharmacyReport, f: FrameState): PdfSection[] {
     {
       heading: 'Stock now',
       rows: [
-        ...(d.money ? ([['Stock value (at cost)', formatValue('money', s.value)]] as [string, string][]) : []),
+        ...(d.finance ? ([['Stock value (at cost)', formatValue('money', s.value)]] as [string, string][]) : []),
         [`Batches expiring in ${s.nearExpiryDays} days`, String(s.nearExpiryBatches)],
         ['Expired batches still in stock', String(s.expiredBatches)],
         ['Medicines out of stock', String(s.outOfStockItems)],

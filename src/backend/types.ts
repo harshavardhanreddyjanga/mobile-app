@@ -194,7 +194,7 @@ export type BillPart = keyof RevenueParts;
 export interface WardFigures {
   ward: string;
   bedDays: number;
-  /** null when the user may not see revenue (Management Level 2). */
+  /** null when the user may not see this money (collections and dues: Levels 2 and 4). */
   ipNet: number | null;
   /** Average revenue per occupied bed-day; null with no bed-days. */
   arpob: number | null;
@@ -330,6 +330,8 @@ export interface BranchAccess {
   branches: { id: string; name: string }[];
   /** The user may see all branches combined. */
   canViewAll: boolean;
+  /** The hospital's IANA timezone (MA-HOME-02), when the server gives it. */
+  timeZone: string | null;
 }
 
 export interface AppAlert {
@@ -419,6 +421,71 @@ export interface DailySummary {
   businessDate: string;
   createdAt: string;
   figures: DailySummaryFigure[];
+}
+
+/** A figure in the branch comparison: any figure, or one of its two ratios. */
+export type BranchCompareKey = FigureKey | 'collectionRate' | 'arpob';
+
+export interface BranchCompareCell {
+  /** Money in rupees. null when there is nothing to show. */
+  value: number | null;
+  compare: number | null;
+  unavailable: string | null;
+}
+
+/** Every key figure for several branches over the same period (MA-BR-02). */
+export interface BranchCompare {
+  from: string;
+  to: string;
+  periodTo: string;
+  compareFrom: string | null;
+  compareTo: string | null;
+  compare: 'previous' | 'last_year';
+  refreshedAt: string | null;
+  metrics: BranchCompareKey[];
+  branches: { branchId: string; branchName: string; values: Partial<Record<BranchCompareKey, BranchCompareCell>> }[];
+}
+
+export interface BranchCompareQuery {
+  branchIds: string[];
+  period?: PeriodType;
+  offset?: number;
+  from?: string;
+  to?: string;
+  compare: 'previous' | 'last_year';
+}
+
+export type AuditKind = 'all' | 'views' | 'shares' | 'changes';
+
+/** One entry of the management app's audit trail (BE-08). */
+export interface AuditEntry {
+  id: string;
+  at: string;
+  kind: 'view' | 'share' | 'change';
+  userId: string | null;
+  userName: string;
+  role: string | null;
+  method: string;
+  path: string;
+  period: string | null;
+  offset: string | null;
+  from: string | null;
+  to: string | null;
+  compare: string | null;
+  branchName: string | null;
+  /** For a PDF share: the screen shared. */
+  screen: string | null;
+  deviceId: string | null;
+  platform: string | null;
+  appVersion: string | null;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  /** Pass as `before` for the next (older) page; null at the end. */
+  nextBefore: string | null;
+  /** roleLabel: the role in words, e.g. "Management · Medical Director". */
+  people: { id: string; name: string; role: string; roleLabel: string }[];
 }
 
 export type DefaultRange = 'today' | 'yesterday' | 'last_7_days' | 'last_30_days' | 'this_month';
@@ -552,8 +619,10 @@ interface ServicesHeader {
   /** Today's figures are up to this time ("10:45"), when the period includes today. */
   upTo: string | null;
   refreshedAt: string | null;
-  /** false for users who see no money (Level 2): money fields are null. */
+  /** false for users who see no money: money fields are null. */
   money: boolean;
+  /** false without finance access (Levels 2 and 4): margins, purchases and stock value are null. */
+  finance: boolean;
 }
 
 /** Theatre (MA-OT-01). Money in rupees. */
@@ -589,7 +658,7 @@ export interface DiagnosticsReport extends ServicesHeader {
   radiology: DiagnosticsPart;
 }
 
-/** Pharmacy (MA-PH-01). Money in rupees; null for Level 2. */
+/** Pharmacy (MA-PH-01). Money in rupees; margins, purchases and stock value null without finance access. */
 export interface PharmacyReport extends ServicesHeader {
   sales: { op: number | null; ip: number | null; returns: number | null; net: Compared; margin: Compared; marginPercent: number | null; bills: Compared };
   purchase: Compared;
@@ -603,6 +672,31 @@ export interface ReferralsReport extends ServicesHeader {
   visits: Compared;
   sources: { key: string; label: string; value: number; compare: number | null; share: number | null }[];
   referringDoctors: { name: string; source: string; visits: number }[];
+}
+
+/** One group's feedback: responses, average rating (1–5), % rating 4–5, Net Promoter Score (−100…100). */
+export interface FeedbackSummary {
+  responses: number;
+  average: number | null;
+  satisfiedPercent: number | null;
+  nps: number | null;
+}
+
+/** Patient feedback scores, given when visits are closed or patients discharged. */
+export interface FeedbackReport extends ServicesHeader {
+  responses: Compared;
+  /** Visits closed or discharged in the period, and how many of them gave feedback (percent). */
+  closedVisits: number;
+  responseRatePercent: number | null;
+  averageRating: Compared;
+  satisfiedPercent: Compared;
+  nps: Compared & { answered: number; promoters: number; passives: number; detractors: number };
+  ratings: { stars: number; count: number; share: number | null }[];
+  aspects: { key: string; label: string; average: number | null; responses: number }[];
+  visitTypes: (FeedbackSummary & { key: 'OPD' | 'IPD'; label: string })[];
+  departments: (FeedbackSummary & { id: string | null; name: string })[];
+  doctors: (FeedbackSummary & { id: string; name: string; department: string | null })[];
+  comments: { givenAt: string; rating: number; visitType: 'OPD' | 'IPD'; department: string | null; comment: string }[];
 }
 
 export interface AgeingRow {
@@ -749,6 +843,10 @@ export interface Backend {
    * rule: when the API itself withholds a figure, it simply leaves it out.
    */
   hiddenFigures(user: AppUser): FigureKey[];
+  /** Compare branches side by side: Management Level 1 only. */
+  canCompareBranches(user: AppUser): boolean;
+  /** Read the audit log: Management Level 1 only. */
+  canViewAudit(user: AppUser): boolean;
 
   listMyDevices(): Promise<DeviceSession[]>;
   revokeMyDevice(sessionId: string): Promise<void>;
@@ -768,7 +866,7 @@ export interface Backend {
   getFigure(query: FigureQuery): Promise<Figure>;
   getManagementOverviewSummary(query: { period: PeriodType; offset: number; branchId: string | null }): Promise<ManagementOverviewSummary>;
   getBedsNow(branchId: string | null): Promise<BedsNow>;
-  /** Active staff by department, within the user's access (Level 2: own department). */
+  /** Active staff by department, within the user's access (Level 4: own department). */
   getStaff(branchId: string | null): Promise<StaffDirectory>;
   /** Largest (or oldest) open bills; optionally one age range or payer of the ageing view. */
   getOpenDues(query: FigureScope & { sort: 'amount' | 'age'; limit: number; minAgeDays?: number; maxAgeDays?: number; payerCategory?: string; payer?: string }): Promise<OpenDue[]>;
@@ -776,6 +874,7 @@ export interface Backend {
   getDiagnostics(query: ServicesQuery): Promise<DiagnosticsReport>;
   getPharmacy(query: ServicesQuery): Promise<PharmacyReport>;
   getReferrals(query: ServicesQuery): Promise<ReferralsReport>;
+  getFeedback(query: ServicesQuery): Promise<FeedbackReport>;
   getDuesAgeing(scope: FigureScope): Promise<AgeingReport>;
   getMonthTargets(query: { branchId: string | null; offset: number }): Promise<MonthTargets>;
   /** Records a shared PDF in the audit log; sharing must not go ahead if this fails. */
@@ -802,6 +901,10 @@ export interface Backend {
   getAlertDetails(id: string): Promise<AlertDetails>;
   /** The daily summary sent for a business day (YYYY-MM-DD). */
   getDailySummary(date: string): Promise<DailySummary>;
+  /** Every key figure for 2–8 branches over the same period. */
+  getBranchCompare(q: BranchCompareQuery): Promise<BranchCompare>;
+  /** The management app's audit trail, newest first. */
+  getAuditLog(q: { kind: AuditKind; userId?: string | null; before?: string | null; limit?: number }): Promise<AuditPage>;
   getPreferences(): Promise<UserPreferences>;
   updatePreferences(patch: Partial<UserPreferences>): Promise<UserPreferences>;
 }

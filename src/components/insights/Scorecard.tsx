@@ -26,9 +26,11 @@ const DEPT_COLUMNS: ScoreColumn[] = [
   { key: 'surgeries', figure: 'surgeries', label: 'Surgeries', unit: 'count' },
   { key: 'billed', figure: 'billed', label: 'Net revenue', unit: 'money' },
   { key: 'averageStay', figure: 'averageStay', label: 'Avg stay', unit: 'days', upIsGood: false },
-  // Beds have no department, so department occupancy is counted as occupied bed-days
-  // by the admitting doctor's department (midnight census), not as a percentage.
+  // Beds belong to wards, not departments: occupied bed-days are counted by the admitting
+  // doctor's department (midnight census), and a department's occupancy is its share of
+  // the beds in service (MA-PERF-01), so the departments add up to the branch.
   { key: 'bedDays', figure: 'bedDays', label: 'Bed-days', unit: 'count' },
+  { key: 'occupancy', figure: 'occupancy', label: 'Occupancy', unit: 'percent' },
 ];
 const DOC_COLUMNS: ScoreColumn[] = [
   { key: 'opd', figure: 'opd', label: 'OPD consults', unit: 'count' },
@@ -192,7 +194,7 @@ export function Scorecard({
         <Text style={st.foot}>
           {`Each figure against ${compare === 'last_year' ? 'the same dates last year' : custom ? 'the same number of days before' : `the previous ${period}`}. Tap a row to see its trend.`}
           {missing.length ? ` ${missing.join(', ')} could not be loaded.` : ''}
-          {entity === 'departments' ? " Bed-days are beds in use at each midnight, counted by the admitting doctor's department (beds belong to wards, so there is no department occupancy %)." : ''}
+          {entity === 'departments' ? " Bed-days are beds in use at each midnight, counted by the admitting doctor's department. Occupancy is the department's share of the beds in service, so the departments add up to the whole." : ''}
           {entity === 'doctors' && canSee('billed') && !money ? ' Revenue by doctor needs doctor-wise finance access.' : ''}
           {entity === 'doctors' && money ? ' Doctor fees payable are not recorded in Medvel, so they are not shown.' : ''}
         </Text>

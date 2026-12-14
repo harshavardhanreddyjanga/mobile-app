@@ -262,3 +262,46 @@ describe('Level 2: wards without revenue', () => {
     assert.equal(r.wards[0].bedDays, 12);
   });
 });
+
+describe('MA-REV-03 share of total, MA-BE-07 versioned API, patient feedback mapping', () => {
+  test('a ranking row’s share of the total', async () => {
+    const { shareOfTotal } = await import('../src/lib/format');
+    assert.equal(shareOfTotal(25, 100), '25%');
+    assert.equal(shareOfTotal(1, 3), '33%');
+    assert.equal(shareOfTotal(0.4, 100), '<1%');
+    assert.equal(shareOfTotal(0, 100), '0%');
+    assert.equal(shareOfTotal(null, 100), null);
+    assert.equal(shareOfTotal(10, 0), null);
+    assert.equal(shareOfTotal(10, null), null);
+    assert.equal(shareOfTotal(-5, 100), null);
+  });
+
+  test('the API address gets the version path once', async () => {
+    const { versionedApiUrl } = await import('../src/backend');
+    assert.equal(versionedApiUrl('https://h.example/api', '/v1'), 'https://h.example/api/v1');
+    assert.equal(versionedApiUrl('https://h.example/api/', '/v1'), 'https://h.example/api/v1');
+    assert.equal(versionedApiUrl('https://h.example/api/v1', '/v1'), 'https://h.example/api/v1');
+    assert.equal(versionedApiUrl('https://h.example/api', undefined), 'https://h.example/api');
+    assert.equal(versionedApiUrl('', '/v1'), '');
+  });
+
+  test('feedback scores: the client asks /management/insights/feedback and maps the answer', async () => {
+    const { impl, urls } = fakeFetch(() => json(200, {
+      from: '2026-12-01', to: '2026-12-10', money: true, finance: true,
+      responses: { value: 4, compareValue: null }, closedVisits: 10, responseRatePercent: 40,
+      averageRating: { value: 3.8, compareValue: null }, satisfiedPercent: { value: 50, compareValue: null },
+      nps: { value: 0, compareValue: null, answered: 4, promoters: 1, passives: 2, detractors: 1 },
+      departments: [{ id: null, name: 'No department', responses: 1, average: 5, satisfiedPercent: 100, nps: null }],
+      comments: [{ givenAt: '2026-12-10T04:30:00.000Z', rating: 5, visitType: 'IPD', comment: 'Good' }],
+    }));
+    const be = createMedvelBackend({ http: createApiClient({ baseUrl: 'https://h.example/api/v1', timeoutMs: 1000, fetchImpl: impl, auth: auth() }) });
+    const r = await be.getFeedback({ period: 'month', offset: 0, compare: 'previous', branchId: 'b1' });
+    assert.match(urls[0], /^https:\/\/h\.example\/api\/v1\/management\/insights\/feedback\?/);
+    assert.match(urls[0], /branchId=b1/);
+    assert.equal(r.responses.value, 4);
+    assert.equal(r.nps.passives, 2);
+    assert.deepEqual(r.departments[0], { id: null, name: 'No department', responses: 1, average: 5, satisfiedPercent: 100, nps: null });
+    assert.deepEqual(r.comments[0], { givenAt: '2026-12-10T04:30:00.000Z', rating: 5, visitType: 'IPD', department: null, comment: 'Good' });
+    assert.deepEqual(r.ratings, []);
+  });
+});

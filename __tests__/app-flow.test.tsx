@@ -17,6 +17,8 @@ import { getMockContext } from 'expo-router/testing-library';
 import { createGestureController } from 'react-native-gesture-handler/jest-utils';
 
 import { connectivity } from '@/api/connectivity';
+import { resetHospitalTimeZone } from '@/insights/hospitalTime';
+import { greetingFor } from '@/lib/format';
 import { forgetLayoutInMemory } from '@/insights/homeLayout';
 import { tokens } from '@/session/runtime';
 
@@ -253,6 +255,14 @@ interface FakeSession { id: string; userId: string; deviceId: string; deviceName
 const srv = {
   /** While set, figure requests wait for it (to look at the screen mid-refresh). */
   hold: null as Promise<void> | null,
+  /** The AI service answers as over its per-minute allowance. */
+  aiBusy: false,
+  /** The hospital's timezone as the API gives it with the branch list. */
+  timeZone: 'Asia/Kolkata',
+  /** Audit entries per page in the fake API (null = as asked). */
+  auditPage: null as number | null,
+  /** Branches this user can see. */
+  branches: [] as { id: string; name: string; code: string; isHeadOffice: boolean }[],
   users: [] as FakeUser[],
   trusted: new Set<string>(), // `${userId}|${deviceId}`
   sessions: [] as FakeSession[],
@@ -285,13 +295,17 @@ const srv = {
   monthTarget: true,
   shareAuditStatus: 201,
   seq: 0,
-  calls: [] as { method: string; path: string; auth?: string; version?: string; body?: Record<string, unknown>; query?: Record<string, string> }[],
+  calls: [] as { method: string; path: string; apiVersion?: string | null; auth?: string; version?: string; body?: Record<string, unknown>; query?: Record<string, string> }[],
 };
 
 function resetServer() {
+  srv.aiBusy = false;
+  srv.timeZone = 'Asia/Kolkata';
+  srv.auditPage = null;
+  srv.branches = [{ id: 'b1', name: 'Main branch', code: 'MAIN', isHeadOffice: true }, { id: 'b2', name: 'City branch', code: 'CITY', isHeadOffice: false }];
   srv.users = [
     { id: 'u1', login: 'asha', password: 'right-password', name: 'Asha Rao', role: 'MANAGEMENT_LEVEL_1', totp: true, departmentName: null },
-    { id: 'u2', login: 'newmd', password: 'right-password', name: 'Ravi Kumar', role: 'MANAGEMENT_LEVEL_2', totp: false, departmentName: 'Cardiology' },
+    { id: 'u2', login: 'newmd', password: 'right-password', name: 'Ravi Kumar', role: 'MANAGEMENT_LEVEL_4', totp: false, departmentName: 'Cardiology' },
     { id: 'u3', login: 'nurse', password: 'right-password', name: 'Nina Paul', role: 'NURSE', totp: true, departmentName: null },
     { id: 'u4', login: 'root', password: 'right-password', name: 'Sam Admin', role: 'SUPER_ADMIN', totp: true, departmentName: null },
   ];
@@ -349,9 +363,9 @@ const tile = (metric: string, unit: string, value: number | null, compareValue: 
 const homeDto = (u: FakeUser) => ({
   date: '2026-12-10', compareDate: '2026-12-03', upTo: NOW_TIME, refreshedAt: new Date(Date.now()).toISOString(),
   tiles: [
-    // Like the API: Level 2 (department heads) gets no revenue tiles at all.
+    // Like the API: Level 4 (department heads) gets billed revenue but no collections or dues.
+    tile('billed', 'paise', 184_000_000, 173_600_000, { sources: SOURCES }),
     ...(u.departmentName ? [] : [
-      tile('billed', 'paise', 184_000_000, 173_600_000, { sources: SOURCES }),
       tile('collected', 'paise', 151_000_000, 155_700_000, { sources: SOURCES }),
       tile('outstanding', 'paise', 2_360_000_000, 2_318_000_000),
     ]),
@@ -417,7 +431,7 @@ function handle(method: string, path: string, headers: Record<string, string>, b
       return reply(200, { token, user: userDto(u), tenant: TENANT });
     }
     if (String(body.appVersion) < srv.minVersion) return reply(426, { error: 'This app version is no longer supported. Update the app to continue.', code: 'APP_UPDATE_REQUIRED' });
-    if (!['MANAGEMENT_LEVEL_1', 'MANAGEMENT_LEVEL_2', 'SUPER_ADMIN'].includes(u.role)) {
+    if (!['MANAGEMENT_LEVEL_1', 'MANAGEMENT_LEVEL_2', 'MANAGEMENT_LEVEL_3', 'MANAGEMENT_LEVEL_4', 'SUPER_ADMIN'].includes(u.role)) {
       return reply(403, { error: 'This account does not have access to the management app.', code: 'MOBILE_ACCESS_DENIED' });
     }
     if (!u.totp) return reply(403, { error: 'Set up an authenticator before signing in to the mobile app', code: 'MFA_SETUP_REQUIRED' });
@@ -511,8 +525,58 @@ function handle(method: string, path: string, headers: Record<string, string>, b
   }
   if (path === '/users') return reply(200, srv.users.map(userDto));
   if (path.startsWith('/management/')) {
-    if (!['MANAGEMENT_LEVEL_1', 'MANAGEMENT_LEVEL_2', 'SUPER_ADMIN'].includes(me.role)) return reply(403, { error: 'Insufficient permissions' });
-    if (path === '/management/branches') return reply(200, { branches: [{ id: 'b1', name: 'Main branch', code: 'MAIN', isHeadOffice: true }, { id: 'b2', name: 'City branch', code: 'CITY', isHeadOffice: false }], canViewAll: true });
+    if (!['MANAGEMENT_LEVEL_1', 'MANAGEMENT_LEVEL_2', 'MANAGEMENT_LEVEL_3', 'MANAGEMENT_LEVEL_4', 'SUPER_ADMIN'].includes(me.role)) return reply(403, { error: 'Insufficient permissions' });
+    if (path === '/management/branches') return reply(200, { branches: srv.branches, canViewAll: true, timeZone: srv.timeZone, businessDate: '2026-12-10' });
+    if (path === '/management/insights/ai-summary' && method === 'POST') {
+      if (srv.aiBusy) return reply(503, { error: 'The AI service is busy right now. Try again in a minute.', code: 'AI_BUSY' });
+      return reply(200, { summary: 'PERIOD OVERVIEW\nA good quarter.', generatedAt: new Date(Date.now()).toISOString(), from: '2026-10-01', to: '2026-12-10', periodTo: '2026-12-31', compareFrom: '2026-07-01', compareTo: '2026-09-10' });
+    }
+    if (path === '/management/audit') {
+      if (me.role !== 'MANAGEMENT_LEVEL_1') return reply(403, { error: 'The audit log is for Management Level 1' });
+      const e = (id: string, at: string, kind: string, userName: string, method: string, p: string, extra: Record<string, unknown> = {}) => ({
+        id, at, kind, userId: userName === 'Asha Rao' ? 'u1' : 'u2', userName, role: null, method, path: p, period: null, offset: null, from: null, to: null, compare: null,
+        branchName: null, screen: null, deviceId: 'dev', platform: 'android', appVersion: '1.0.0', ...extra,
+      });
+      const all = [
+        e('a1', '2026-12-10T05:20:00.000Z', 'view', 'Asha Rao', 'GET', '/management/insights/metrics/billed', { period: 'month', offset: '0', branchName: 'Main branch' }),
+        e('a2', '2026-12-10T05:10:00.000Z', 'share', 'Asha Rao', 'POST', '/management/share-audit', { screen: 'collected', from: '2026-12-01', to: '2026-12-10', branchName: 'City branch' }),
+        e('a3', '2026-12-10T05:00:00.000Z', 'change', 'Ravi Kumar', 'PUT', '/management/settings'),
+        e('a4', '2026-12-09T09:00:00.000Z', 'view', 'Ravi Kumar', 'GET', '/management/insights/branch-compare', { period: 'week', offset: '-1', compare: 'last_year' }),
+      ];
+      const kind = query.get('kind') ?? 'all';
+      let list = all.filter((x) => kind === 'all' || x.kind === kind.slice(0, -1));
+      if (query.get('userId')) list = list.filter((x) => x.userId === query.get('userId'));
+      const before = query.get('before');
+      if (before) list = list.filter((x) => x.at < before);
+      const limit = Number(query.get('limit') ?? 50);
+      // Pages of two when asked for few, to test "Show older entries".
+      const size = srv.auditPage ?? limit;
+      const page = list.slice(0, size);
+      return reply(200, { entries: page, nextBefore: list.length > size ? page.at(-1)!.at : null, people: [{ id: 'u1', name: 'Asha Rao', role: 'MANAGEMENT_LEVEL_1' }, { id: 'u2', name: 'Ravi Kumar', role: 'MANAGEMENT_LEVEL_4' }] });
+    }
+    if (path === '/management/insights/branch-compare') {
+      // Like the API: Level 1 only, 2 to 8 branches it can see.
+      if (me.role !== 'MANAGEMENT_LEVEL_1') return reply(403, { error: 'Comparing branches is for Management Level 1' });
+      const ids = (query.get('branchIds') ?? '').split(',');
+      if (ids.length < 2 || ids.length > 8 || ids.some((id) => !srv.branches.some((b) => b.id === id))) return reply(400, { error: 'Choose between 2 and 8 branches' });
+      // Main leads money; City leads patient volume; Lake has the shortest stay.
+      const BY: Record<string, Record<string, [number | null, number | null]>> = {
+        b1: { billed: [184_000_000, 160_000_000], collected: [150_000_000, 140_000_000], outstanding: [40_000_000, 35_000_000], opd: [412, 380], registrations: [90, 85], conversion: [8.5, 8], er: [30, 28], surgeries: [12, 10], admissions: [31, 28], discharges: [27, 30], inpatients: [160, 150], bedDays: [4960, 4500], occupancy: [80, 78], averageStay: [4.2, 4.5], collectionRate: [81.52, 87.5], arpob: [3_000_000, 2_800_000] },
+        b2: { billed: [90_000_000, 100_000_000], collected: [85_000_000, 80_000_000], outstanding: [10_000_000, 12_000_000], opd: [520, 500], registrations: [120, 110], conversion: [6, 6.5], er: [45, 40], surgeries: [6, 7], admissions: [20, 22], discharges: [19, 21], inpatients: [70, 72], bedDays: [2170, 2160], occupancy: [70, 72], averageStay: [3.8, 3.9], collectionRate: [94.44, 80], arpob: [2_000_000, 2_100_000] },
+        b3: { billed: [60_000_000, 55_000_000], collected: [50_000_000, 45_000_000], outstanding: [5_000_000, 6_000_000], opd: [200, 210], registrations: [40, 42], conversion: [5, 5], er: [10, 12], surgeries: [3, 3], admissions: [10, 9], discharges: [11, 10], inpatients: [30, 28], bedDays: [930, 840], occupancy: [60, 55], averageStay: [3.1, 3.3], collectionRate: [83.33, 81.82], arpob: [1_500_000, 1_400_000] },
+      };
+      const metrics = ['billed', 'collected', 'outstanding', 'opd', 'registrations', 'conversion', 'er', 'surgeries', 'admissions', 'discharges', 'inpatients', 'bedDays', 'occupancy', 'averageStay', 'collectionRate', 'arpob'];
+      const from = query.get('from') ?? '2026-12-01';
+      const to = query.get('to') ?? '2026-12-10';
+      return reply(200, {
+        from, to, periodTo: query.get('to') ?? '2026-12-31', compareFrom: '2026-11-01', compareTo: '2026-11-10', upTo: null,
+        compare: query.get('compare'), refreshedAt: new Date(Date.now()).toISOString(), metrics,
+        branches: ids.map((id) => ({
+          branchId: id, branchName: srv.branches.find((b) => b.id === id)!.name,
+          values: Object.fromEntries(metrics.map((m) => [m, { value: (BY[id] ?? BY.b3)[m][0], compareValue: (BY[id] ?? BY.b3)[m][1], unavailable: null }])),
+        })),
+      });
+    }
     if (path === '/management/alerts' && method === 'GET') return reply(200, srv.alerts);
     if (path === '/management/alerts/al4/details' && method === 'GET') {
       return reply(200, {
@@ -570,8 +634,8 @@ function handle(method: string, path: string, headers: Record<string, string>, b
       return reply(200, { id: 'pd1', deviceId: body.deviceId, platform: body.platform, active: true });
     }
     if (path === '/management/alerts/rules' && method === 'GET') {
-      const kinds = me.role === 'MANAGEMENT_LEVEL_2' ? ['OUTSTANDING_ABOVE', 'BILL_ABOVE', 'OPD_BELOW_USUAL', 'ER_CASES_PER_HOUR_ABOVE'] : ['WARD_OCCUPANCY_ABOVE', 'OUTSTANDING_ABOVE', 'BILL_ABOVE', 'OPD_BELOW_USUAL', 'ER_CASES_PER_HOUR_ABOVE'];
-      return reply(200, { rules: srv.rules, kinds, wards: me.role === 'MANAGEMENT_LEVEL_2' ? [] : ['General ward', 'ICU'] });
+      const kinds = me.role === 'MANAGEMENT_LEVEL_4' ? ['OPD_BELOW_USUAL', 'ER_CASES_PER_HOUR_ABOVE'] : ['WARD_OCCUPANCY_ABOVE', 'OUTSTANDING_ABOVE', 'BILL_ABOVE', 'OPD_BELOW_USUAL', 'ER_CASES_PER_HOUR_ABOVE'];
+      return reply(200, { rules: srv.rules, kinds, wards: me.role === 'MANAGEMENT_LEVEL_4' ? [] : ['General ward', 'ICU'] });
     }
     if (path === '/management/alerts/rules' && method === 'POST') {
       const rule = { id: `r${++srv.seq}`, kind: String(body.kind), ward: (body.ward as string | null) ?? null, threshold: Number(body.threshold), enabled: true, urgent: body.urgent === true };
@@ -607,8 +671,8 @@ function handle(method: string, path: string, headers: Record<string, string>, b
     if (path === '/management/insights/wards') {
       // Like the API: money for one doctor needs doctor-wise finance access.
       if (query.get('doctorId') && !srv.doctorFinance) return reply(403, { error: 'Doctor-wise revenue needs doctor-wise finance access', code: 'DOCTOR_FINANCE_REQUIRED' });
-      // Like the API: Level 2 gets bed-days and stays, never revenue.
-      const strip = (w: ReturnType<typeof wardRow>) => (me.departmentName ? { ...w, ipNetPaise: null, arpobPaise: null } : w);
+      // Like the API: Level 4's wards are scoped to their department by the server.
+      const strip = (w: ReturnType<typeof wardRow>) => w;
       return reply(200, { from: '2026-12-10', to: '2026-12-10', refreshedAt: null, totals: strip(wardRow('All wards', 30, 600_000_00, 5, 4.4)), wards: [wardRow('ICU', 10, 400_000_00, 2, 6.5), wardRow('General ward', 20, 200_000_00, 3, 3.0), wardRow('No ward recorded', 0, 0, 0, null)].map(strip) });
     }
     if (path === '/management/insights/inpatient-advances') {
@@ -625,8 +689,10 @@ function handle(method: string, path: string, headers: Record<string, string>, b
       if (srv.shareAuditStatus !== 201) return reply(srv.shareAuditStatus, { error: 'Could not record the share' });
       return reply(201, { recorded: true, action: 'MANAGEMENT_SCREEN_SHARED_AS_PDF', ...body });
     }
-    const services = (q: URLSearchParams) => ({ from: q.get('from') ?? '2026-12-10', to: q.get('to') ?? '2026-12-10', compareFrom: '2026-12-09', compareTo: '2026-12-09', upTo: NOW_TIME, refreshedAt: new Date(Date.now()).toISOString(), money: !me.departmentName });
-    const money = (v: number | null) => (me.departmentName ? null : v);
+    const services = (q: URLSearchParams) => ({ from: q.get('from') ?? '2026-12-10', to: q.get('to') ?? '2026-12-10', compareFrom: '2026-12-09', compareTo: '2026-12-09', upTo: NOW_TIME, refreshedAt: new Date(Date.now()).toISOString(), money: true, finance: !me.departmentName });
+    // Like the API: Level 4 sees revenue; margins, purchases and stock value need finance access.
+    const money = (v: number | null) => v;
+    const fin = (v: number | null) => (me.departmentName ? null : v);
     if (path === '/management/insights/theatre') {
       return reply(200, {
         ...services(query), scheduled: { value: 9, compareValue: 8 }, done: { value: 7, compareValue: 8 }, cancelled: { value: 2, compareValue: 0 },
@@ -644,9 +710,9 @@ function handle(method: string, path: string, headers: Record<string, string>, b
     if (path === '/management/insights/pharmacy') {
       return reply(200, {
         ...services(query),
-        sales: { opPaise: money(9_000_000), ipPaise: money(6_500_000), returnsPaise: money(500_000), netPaise: money(15_000_000), marginPaise: money(4_200_000), marginPercent: me.departmentName ? null : 28, compareNetPaise: money(13_000_000), compareMarginPaise: money(null), bills: 88, compareBills: 80 },
-        purchasePaise: money(20_000_000), comparePurchasePaise: money(null),
-        stock: { valuePaise: money(310_000_000), valueComplete: true, nearExpiryDays: 90, nearExpiryBatches: 3, expiredBatches: 1, outOfStockItems: 2, lowStockItems: 4 },
+        sales: { opPaise: money(9_000_000), ipPaise: money(6_500_000), returnsPaise: money(500_000), netPaise: money(15_000_000), marginPaise: fin(4_200_000), marginPercent: me.departmentName ? null : 28, compareNetPaise: money(13_000_000), compareMarginPaise: fin(null), bills: 88, compareBills: 80 },
+        purchasePaise: fin(20_000_000), comparePurchasePaise: fin(null),
+        stock: { valuePaise: fin(310_000_000), valueComplete: true, nearExpiryDays: 90, nearExpiryBatches: 3, expiredBatches: 1, outOfStockItems: 2, lowStockItems: 4 },
         nearExpiry: [{ item: 'Amoxicillin 500 mg', batch: 'AMX-22', expiry: '2027-01-15', quantity: 40 }],
         outOfStock: ['Insulin glargine', 'Pantoprazole 40 mg'],
       });
@@ -656,6 +722,25 @@ function handle(method: string, path: string, headers: Record<string, string>, b
         ...services(query), visits: { value: 100, compareValue: 90 },
         sources: [{ key: 'WALK_IN', label: 'Walk-in', value: 60, compareValue: 55, share: 60 }, { key: 'DOCTOR', label: 'Referred by a doctor', value: 40, compareValue: 35, share: 40 }],
         referringDoctors: [{ name: 'Dr. Suresh Nair', source: 'Referred by a doctor', visits: 12 }],
+      });
+    }
+    if (path === '/management/insights/feedback') {
+      // Like the API: Level 4 sees its own department only.
+      const cardiology = { id: 'd1', name: 'Cardiology', responses: 3, average: 4.3, satisfiedPercent: 66.7, nps: 33 };
+      const surgery = { id: 'd2', name: 'General Surgery', responses: 1, average: 2, satisfiedPercent: 0, nps: -100 };
+      const depts = me.departmentName ? [cardiology] : [cardiology, surgery];
+      const responses = depts.reduce((n, x) => n + x.responses, 0);
+      return reply(200, {
+        ...services(query),
+        responses: { value: responses, compareValue: 2 }, closedVisits: 10, responseRatePercent: responses * 10,
+        averageRating: { value: me.departmentName ? 4.3 : 3.8, compareValue: 4 }, satisfiedPercent: { value: 50, compareValue: 50 },
+        nps: { value: me.departmentName ? 33 : 0, compareValue: 50, answered: responses, promoters: 1, passives: 1, detractors: 1 },
+        ratings: [5, 4, 3, 2, 1].map((stars) => ({ stars, count: stars === 5 ? 1 : stars === 4 ? 1 : stars === 2 ? 1 : 0, share: 25 })),
+        aspects: [{ key: 'doctor', label: 'Doctor', average: 4.5, responses: 2 }, { key: 'staff', label: 'Nurses and staff', average: null, responses: 0 }],
+        visitTypes: [{ key: 'OPD', label: 'Out-patients', responses: 2, average: 4.5, satisfiedPercent: 100, nps: 50 }, { key: 'IPD', label: 'In-patients', responses: 0, average: null, satisfiedPercent: null, nps: null }],
+        departments: depts,
+        doctors: [{ id: 'doc1', name: 'Dr. Meera Iyer', department: 'Cardiology', responses: 3, average: 4.3, satisfiedPercent: 66.7, nps: 33 }],
+        comments: [{ givenAt: '2026-12-10T04:30:00.000Z', rating: 5, visitType: 'OPD', department: 'Cardiology', comment: 'Kind nurses, short wait.' }],
       });
     }
     if (path === '/management/insights/dues-ageing') {
@@ -677,7 +762,6 @@ function handle(method: string, path: string, headers: Record<string, string>, b
       });
     }
     if (path === '/management/insights/targets/month') {
-      if (me.departmentName) return reply(403, { error: 'Revenue figures are outside your access', code: 'REVENUE_ACCESS_REQUIRED' });
       const off = Number(query.get('offset') ?? 0);
       const line = (label: string, target: number, actual: number) => ({ label, targetPaise: target, actualPaise: actual, share: Math.round((actual * 1000) / target) / 1000 });
       return reply(200, {
@@ -712,7 +796,7 @@ function handle(method: string, path: string, headers: Record<string, string>, b
     if (path === '/management/insights/staff') {
       if (srv.staffFail > 0) { srv.staffFail--; return reply(500, { error: 'Something went wrong' }); }
       const branch = query.get('branchId');
-      // Same rules as the API: Level 2 sees only their department; staff with no department only with every branch in view.
+      // Same rules as the API: Level 4 sees only their department; staff with no department only with every branch in view.
       const mine = srv.staff.filter((e) => (me.departmentName ? e.dept?.name === me.departmentName : true) && (branch ? e.dept?.branchId === branch : true) && (e.dept || (!branch && !me.departmentName)));
       const groups = new Map<string, { id: string | null; name: string; branchName: string | null; doctors: number; staff: { id: string; code: string; name: string; designation: string | null; type: string | null; doctor: boolean }[] }>();
       for (const e of mine) {
@@ -753,12 +837,16 @@ function handle(method: string, path: string, headers: Record<string, string>, b
 }
 
 global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
-  const [path, qs = ''] = url.replace('https://api.test', '').split('?');
+  const [rawPath, qs = ''] = url.replace('https://api.test', '').split('?');
+  // MA-BE-07: the app calls the versioned API; the stand-in answers only under /v1, like a server without the old paths.
+  const apiVersion = /^\/v(\d+)\//.exec(rawPath)?.[1] ?? null;
+  const path = apiVersion ? rawPath.slice(apiVersion.length + 2) : rawPath;
   const headers = (init.headers ?? {}) as Record<string, string>;
   const body = init.body ? JSON.parse(String(init.body)) : {};
   const method = init.method ?? 'GET';
-  srv.calls.push({ method, path, auth: headers.Authorization, version: headers['X-App-Version'], body, query: Object.fromEntries(new URLSearchParams(qs)) });
+  srv.calls.push({ method, path, apiVersion, auth: headers.Authorization, version: headers['X-App-Version'], body, query: Object.fromEntries(new URLSearchParams(qs)) });
   if (srv.down) throw new TypeError('Network request failed');
+  if (apiVersion !== '1') return reply(404, { error: 'Not found' });
   if (srv.hold && path.startsWith('/management/insights/metrics/')) await srv.hold;
   const res = handle(method, path, headers, body, new URLSearchParams(qs));
   if (path === '/auth/refresh' && res.status === 200 && srv.dropRefreshReplies > 0) {
@@ -833,6 +921,7 @@ async function pullToRefresh(testID = 'home-scroll') {
 beforeEach(async () => {
   await tokens.clear(); // no access token carried over from the previous test's "process"
   connectivity.reset();
+  resetHospitalTimeZone();
   forgetLayoutInMemory(); // a new "process": the layout comes from the (cleared) phone storage
   mockStore.clear();
   mockFiles.clear();
@@ -944,11 +1033,11 @@ test('authenticator setup for a user without one, then signed in; the key is nev
   expect(anySecretContains('web-')).toBe(false);
   // Department-level access: no bed figures, with the server's reason.
   expect(await screen.findByText(DEPT_BEDS)).toBeTruthy();
-  // Level 2 sees no revenue, collections or dues (not on home, not in the tab bar), but the other figures.
+  // Level 4 (Head of Department) sees their department's billed revenue, not collections or dues.
   expect(screen.getByLabelText(/^OPD visits:/)).toBeTruthy();
   expect(screen.getByLabelText(/^Surgeries:/)).toBeTruthy();
-  expect(screen.queryByText('Revenue today')).toBeNull();
-  expect(screen.queryByLabelText(/^Billed today/)).toBeNull();
+  expect(screen.getByText('Revenue today')).toBeTruthy();
+  expect(screen.getByLabelText(/^Billed today/)).toBeTruthy();
   expect(screen.queryByLabelText(/^Collected:/)).toBeNull();
   expect(screen.queryByLabelText(/^Outstanding:/)).toBeNull();
   expect(screen.queryByRole('tab', { name: 'Revenue' })).toBeNull();
@@ -1129,7 +1218,7 @@ test("super admin: signs out another user's phone", async () => {
   await signInNewDevice('root');
   await openSettings();
   await fireEvent.press(await screen.findByText("Manage another user's devices"));
-  await fireEvent.press(await screen.findByLabelText('Asha Rao, Management · hospital-wide'));
+  await fireEvent.press(await screen.findByLabelText('Asha Rao, Management · Chairman / owner'));
   expect(await screen.findByText('Asha Galaxy')).toBeTruthy();
   await fireEvent.press(screen.getByLabelText('Sign out Asha Galaxy'));
   expect(await screen.findByText('Asha Galaxy was signed out.')).toBeTruthy();
@@ -1145,7 +1234,7 @@ test("super admin: resets a user's lost authenticator; that user's phones are si
   await signInNewDevice('root');
   await openSettings();
   await fireEvent.press(await screen.findByText("Manage another user's devices"));
-  await fireEvent.press(await screen.findByLabelText('Asha Rao, Management · hospital-wide'));
+  await fireEvent.press(await screen.findByLabelText('Asha Rao, Management · Chairman / owner'));
   await screen.findByText('Asha Galaxy');
 
   await fireEvent.press(screen.getByRole('button', { name: 'Reset authenticator' }));
@@ -1432,7 +1521,7 @@ test('settings: search narrows the settings; no match; clear', async () => {
   expect(screen.getByRole('switch', { name: 'Block screenshots' })).toBeTruthy();
 });
 
-test('settings: Level 2 search does not offer money settings', async () => {
+test('settings: Level 4 search does not offer money settings', async () => {
   srv.users.find((u) => u.login === 'newmd')!.totp = true;
   await launch();
   await createPinAndReachLogin();
@@ -1663,30 +1752,119 @@ test('branch picker: every figure switches to the chosen branch', async () => {
   expect(await screen.findByLabelText('Branch: City branch. Change branch')).toBeTruthy();
 });
 
-test('MA-BR-02: compare branches for day, week, month, quarter and year', async () => {
-  await launch();
-  await createPinAndReachLogin();
-  await signInNewDevice();
+const compareCalls = () => calls('/management/insights/branch-compare');
+const lakeBranch = { id: 'b3', name: 'Lake branch', code: 'LAKE', isHeadOffice: false };
+
+test('MA-BR-02: Level 1 compares every key figure across branches, with the leader on each', async () => {
+  await signedInHome();
   await fireEvent.press(await screen.findByLabelText('Compare branches'));
-
   expect(await screen.findByRole('header', { name: 'Compare branches' })).toBeTruthy();
-  expect(await screen.findByText('Main branch')).toBeTruthy();
-  expect(screen.getByText('City branch')).toBeTruthy();
-
-  for (const [label, period] of [
-    ['Day', 'day'],
-    ['Week', 'week'],
-    ['Month', 'month'],
-    ['Quarter', 'quarter'],
-    ['Year', 'year'],
-  ] as const) {
-    if (period !== 'day') await fireEvent.press(screen.getByRole('tab', { name: label }));
-    await waitFor(() => {
-      const queries = metricCalls('billed').map((call) => call.query);
-      expect(queries.some((q) => q?.branchId === 'b1' && q.period === period && q.offset === '0')).toBe(true);
-      expect(queries.some((q) => q?.branchId === 'b2' && q.period === period && q.offset === '0')).toBe(true);
-    });
+  // One request for all the figures of all the branches.
+  await waitFor(() => expect(compareCalls()).toHaveLength(1));
+  expect(compareCalls()[0].query).toEqual({ branchIds: 'b1,b2', period: 'month', offset: '0', compare: 'previous' });
+  expect(metricCalls('billed')).toHaveLength(0);
+  // Every figure is there: revenue, patients and beds, plus the two ratios.
+  for (const t of ['Billed revenue', 'Collections', 'Collection rate', 'Outstanding dues', 'ARPOB', 'OPD visits', 'New registrations', 'OPD to IP conversion', 'ER cases', 'Surgeries done', 'Admissions', 'Discharges', 'IPD patients', 'Occupied bed-days', 'Bed occupancy', 'Average length of stay']) {
+    expect(await screen.findByText(t)).toBeTruthy();
   }
+  // Values, shares of the total and the leader.
+  expect(screen.getByLabelText('Billed revenue, Main branch: ₹18.4 L, 67.2% of total, leads')).toBeTruthy();
+  expect(screen.getByLabelText('Billed revenue, City branch: ₹9.0 L, 32.8% of total')).toBeTruthy();
+  expect(screen.getByLabelText('OPD visits, City branch: 520, 55.8% of total, leads')).toBeTruthy();
+  expect(screen.getByLabelText('Collection rate, City branch: 94.4%, leads')).toBeTruthy();
+  // Lower is better for dues and length of stay.
+  expect(screen.getByLabelText('Outstanding dues, City branch: ₹1.0 L, 20% of total, leads')).toBeTruthy();
+  expect(screen.getByLabelText('Average length of stay, City branch: 3.8 days, leads')).toBeTruthy();
+  expect(screen.getByLabelText(/^Average length of stay, Main branch: 4\.2 days$/)).toBeTruthy();
+  // At a glance: how many figures each branch leads.
+  const main = screen.getByLabelText(/^Main branch leads \d+ of 16 figures/).props.accessibilityLabel as string;
+  const city = screen.getByLabelText(/^City branch leads \d+ of 16 figures/).props.accessibilityLabel as string;
+  expect(main).toMatch(/Billed revenue/);
+  expect(city).toMatch(/OPD visits/);
+  const leads = (l: string) => Number(/leads (\d+) of/.exec(l)![1]);
+  expect(leads(main) + leads(city)).toBe(16);
+  // Change against the previous period, on every row.
+  expect(screen.getAllByText('vs before').length).toBeGreaterThanOrEqual(32);
+});
+
+test('MA-BR-02: add and remove branches (two to eight)', async () => {
+  srv.branches.push(lakeBranch);
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText('Compare branches'));
+  // Every branch to start with.
+  await waitFor(() => expect(compareCalls().at(-1)!.query?.branchIds).toBe('b1,b2,b3'));
+  expect(await screen.findByLabelText('Billed revenue, Lake branch: ₹6.0 L, 18% of total')).toBeTruthy();
+  expect(screen.getByText('BRANCHES · 3 OF 3')).toBeTruthy();
+  // Remove one.
+  await fireEvent.press(screen.getByRole('checkbox', { name: 'Lake branch' }));
+  await waitFor(() => expect(compareCalls().at(-1)!.query?.branchIds).toBe('b1,b2'));
+  expect(await screen.findByText('BRANCHES · 2 OF 3')).toBeTruthy();
+  await waitFor(() => expect(screen.queryByLabelText(/^Billed revenue, Lake branch/)).toBeNull());
+  // Two is the least: neither can be taken off now.
+  expect(screen.getByRole('checkbox', { name: 'Main branch' })).toBeDisabled();
+  expect(screen.getByRole('checkbox', { name: 'City branch' })).toBeDisabled();
+  // Add it back.
+  await fireEvent.press(screen.getByRole('checkbox', { name: 'Lake branch' }));
+  await waitFor(() => expect(compareCalls().at(-1)!.query?.branchIds).toBe('b1,b2,b3'));
+  expect(await screen.findByLabelText(/^Billed revenue, Lake branch: ₹6\.0 L/)).toBeTruthy();
+  // "Only first two", then "Select all".
+  await fireEvent.press(screen.getByText('Only first two'));
+  await waitFor(() => expect(compareCalls().at(-1)!.query?.branchIds).toBe('b1,b2'));
+  await fireEvent.press(await screen.findByText('Select all'));
+  await waitFor(() => expect(compareCalls().at(-1)!.query?.branchIds).toBe('b1,b2,b3'));
+});
+
+test('MA-BR-02: compare any period, custom dates, and against last year', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText('Compare branches'));
+  await waitFor(() => expect(compareCalls()).toHaveLength(1));
+  for (const [label, period] of [['Day', 'day'], ['Week', 'week'], ['Quarter', 'quarter'], ['Year', 'year'], ['Month', 'month']] as const) {
+    await fireEvent.press(screen.getByRole('tab', { name: label }));
+    await waitFor(() => expect(compareCalls().at(-1)!.query).toMatchObject({ period, offset: '0' }));
+  }
+  await fireEvent.press(screen.getByLabelText('Previous period'));
+  await waitFor(() => expect(compareCalls().at(-1)!.query).toMatchObject({ period: 'month', offset: '-1' }));
+  await fireEvent.press(screen.getByRole('radio', { name: 'Last year' }));
+  await waitFor(() => expect(compareCalls().at(-1)!.query).toMatchObject({ compare: 'last_year', offset: '-1' }));
+  expect((await screen.findAllByText('vs last year')).length).toBeGreaterThan(0);
+  await fireEvent.press(screen.getByLabelText('Custom dates'));
+  await fireEvent.press(await screen.findByLabelText('1 Dec 2026'));
+  await fireEvent.press(screen.getByLabelText('5 Dec 2026'));
+  await fireEvent.press(screen.getByText('Show these dates'));
+  await waitFor(() => expect(compareCalls().at(-1)!.query).toEqual({ branchIds: 'b1,b2', from: '2026-12-01', to: '2026-12-05', compare: 'last_year' }));
+  expect(screen.getByLabelText('Next period')).toBeDisabled();
+  expect(screen.getByLabelText('Previous period')).toBeDisabled();
+});
+
+test('MA-BR-02: filter to revenue, patients or beds', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText('Compare branches'));
+  expect(await screen.findByText('Billed revenue')).toBeTruthy();
+  await fireEvent.press(screen.getByRole('tab', { name: 'Beds' }));
+  expect(await screen.findByText('Occupied bed-days')).toBeTruthy();
+  expect(screen.queryByText('Billed revenue')).toBeNull();
+  expect(screen.queryByText('OPD visits')).toBeNull();
+  expect(screen.getByLabelText(/^Main branch leads \d+ of 4 figures/)).toBeTruthy();
+  await fireEvent.press(screen.getByRole('tab', { name: 'Revenue' }));
+  expect(await screen.findByText('ARPOB')).toBeTruthy();
+  expect(screen.queryByText('Occupied bed-days')).toBeNull();
+  // The filter needs no new request.
+  expect(compareCalls()).toHaveLength(1);
+});
+
+test('MA-BR-02: only Management Level 1 can compare branches', async () => {
+  await signedInHome('newmd');
+  await screen.findByLabelText(/^OPD visits: /);
+  expect(screen.queryByLabelText('Compare branches')).toBeNull();
+  expect(compareCalls()).toHaveLength(0);
+});
+
+test('MA-BR-02: no Compare branches with access to only one branch', async () => {
+  srv.branches = srv.branches.slice(0, 1);
+  await signedInHome();
+  await screen.findByLabelText(/^Billed today /);
+  await waitFor(() => expect(calls('/management/branches').length).toBeGreaterThan(0));
+  expect(screen.queryByLabelText('Compare branches')).toBeNull();
 });
 
 test('notifications: alerts and summaries listed, opened on their figure and day, marked read', async () => {
@@ -1790,7 +1968,7 @@ test('settings: saved on the server at once, in its units', async () => {
   await waitFor(() => expect(srv.prefs.targetReachedEnabled).toBe(false));
 });
 
-test('Level 2: money settings are not offered', async () => {
+test('Level 4: money alert settings are not offered', async () => {
   srv.users.find((u) => u.login === 'newmd')!.totp = true;
   await launch();
   await createPinAndReachLogin();
@@ -1978,18 +2156,17 @@ test('MA-BED-02/03: average stay and ARPOB by ward; empty wards left out', async
   expect(calls('/management/insights/wards')[0].query).toEqual({ period: 'day', offset: '0' });
 });
 
-test('Level 2: in-patients by ward with stays but no revenue anywhere', async () => {
+test('Level 4: in-patients by ward with their department\'s revenue, never collections, dues or advances', async () => {
   srv.users.find((u) => u.login === 'newmd')!.totp = true;
   await launch();
   await createPinAndReachLogin();
   await signInNewDevice('newmd');
   await fireEvent.press(await screen.findByLabelText(/^IPD patients: /));
   expect(await screen.findByText(/^By ward · /i)).toBeTruthy();
-  expect(screen.getByLabelText('ICU: 10 bed-days, 2 discharged, average stay 6.5 days')).toBeTruthy();
-  expect(screen.queryByText('ARPOB')).toBeNull();
-  expect(screen.queryByLabelText(/^Revenue per occupied bed/)).toBeNull();
-  // Level 2 never asks for money figures.
-  expect(srv.calls.filter((c) => /\/metrics\/(billed|collected|outstanding)$/.test(c.path) || ['/management/insights/bills', '/management/insights/open-dues', '/management/insights/inpatient-advances', '/management/insights/targets'].includes(c.path))).toEqual([]);
+  // Revenue is the department's own (the API scopes it); ARPOB is a revenue figure.
+  expect(screen.getByLabelText('ICU: 10 bed-days, 2 discharged, average stay 6.5 days, revenue per occupied bed ₹40,000')).toBeTruthy();
+  // Level 4 never asks for collections, dues or advances.
+  expect(srv.calls.filter((c) => /\/metrics\/(collected|outstanding)$/.test(c.path) || ['/management/insights/open-dues', '/management/insights/inpatient-advances', '/management/insights/dues-ageing'].includes(c.path))).toEqual([]);
 });
 
 test('MA-PERF-02: without doctor-wise finance access, money is never split by doctor', async () => {
@@ -2016,9 +2193,11 @@ test('MA-PERF-01/03: department scorecard with several figures; sort, search, ta
   await fireEvent.press(await screen.findByLabelText(/^Leaderboard/));
   await fireEvent.press(await screen.findByText('Scorecards'));
   const row = await screen.findByLabelText(/^Cardiology\. OPD visits 412.*Net revenue ₹18\.4 L.*Open trend$/);
-  for (const f of ['opd', 'admissions', 'surgeries', 'billed', 'averageStay']) {
+  for (const f of ['opd', 'admissions', 'surgeries', 'billed', 'averageStay', 'bedDays', 'occupancy']) {
     expect(metricCalls(f).at(-1)!.query).toMatchObject({ groupBy: 'department', compare: 'previous', period: 'month', offset: '0' });
   }
+  // MA-PERF-01: occupancy per department (its share of the beds in service).
+  expect(row.props.accessibilityLabel).toMatch(/Occupancy \d/);
   await fireEvent.press(screen.getByLabelText(/^Sort by Net revenue, highest first/));
   await fireEvent.press((await screen.findAllByText('Avg stay')).at(-1)!); // the option in the sort sheet
   expect(await screen.findByLabelText(/^Sort by Avg stay, highest first/)).toBeTruthy();
@@ -2306,7 +2485,7 @@ test('staff: changing branch reloads that branch only', async () => {
   expect(screen.getAllByLabelText(/Open staff list$/).map((c) => c.props.accessibilityLabel)).toEqual(['Emergency: 1 staff · 0 doctors. Open staff list']);
 });
 
-test('staff: Level 2 sees only their own department', async () => {
+test('staff: Level 4 sees only their own department', async () => {
   srv.users.find((u) => u.login === 'newmd')!.totp = true;
   await launch();
   await createPinAndReachLogin();
@@ -2408,23 +2587,32 @@ test('MA-PH-01: pharmacy: OP and IP sales, returns, margin, purchases, stock val
   expect(screen.getByText('Insulin glargine · Pantoprazole 40 mg')).toBeTruthy();
 });
 
-test('Level 2: services show counts and stock, never money; dues by age and targets are refused by the server', async () => {
+test('Level 4: services show revenue and stock counts; margins, purchases and stock value are not theirs', async () => {
   await signedInHome('newmd');
   await screen.findByLabelText(/^Pharmacy: /);
-  // Targets are revenue: no Targets tile, and it is never asked for.
-  expect(screen.queryByText('Targets this month')).toBeNull();
-  expect(calls('/management/insights/targets/month')).toHaveLength(0);
+  // Department revenue against its target is theirs (requirements: HOD sees revenue).
+  expect(await screen.findByText('Targets this month')).toBeTruthy();
   await fireEvent.press(screen.getByLabelText(/^Pharmacy: /));
-  expect(await screen.findByLabelText('Pharmacy bills: 88')).toBeTruthy();
-  expect(screen.queryByLabelText(/^Net sales/)).toBeNull();
+  expect(await screen.findByLabelText(/^Net sales/)).toBeTruthy();
+  // Finance (Levels 1 and 3 only): margin, purchases and stock value.
+  expect(screen.queryByLabelText(/^Margin/)).toBeNull();
+  expect(screen.queryByLabelText(/^Purchases received/)).toBeNull();
   expect(screen.queryByLabelText(/^Stock value/)).toBeNull();
   expect(screen.getByLabelText('Out of stock: 2. medicines')).toBeTruthy();
-  expect(screen.queryByText(/₹/)).toBeNull();
   await fireEvent.press(screen.getByLabelText('Back'));
   await fireEvent.press(await screen.findByLabelText(/^Operation theatre: /));
   expect(await screen.findByLabelText('Surgeries done: 7')).toBeTruthy();
-  expect(screen.queryByLabelText(/^OT revenue/)).toBeNull();
-  expect(screen.queryByText(/₹/)).toBeNull();
+  expect(screen.getByLabelText(/^OT revenue/)).toBeTruthy();
+  // Collections and dues are never asked for.
+  expect(srv.calls.filter((c) => /\/metrics\/(collected|outstanding)$/.test(c.path) || c.path === '/management/insights/dues-ageing' || c.path === '/management/insights/open-dues')).toEqual([]);
+});
+
+test('Level 1 sees pharmacy margin, purchases and stock value', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Pharmacy: /));
+  expect(await screen.findByLabelText(/^Margin/)).toBeTruthy();
+  expect(screen.getByLabelText(/^Purchases received/)).toBeTruthy();
+  expect(screen.getByLabelText(/^Stock value/)).toBeTruthy();
 });
 
 test('MA-DUE-04: Outstanding shows dues by age; the page splits by payer; an age or payer lists its bills', async () => {
@@ -2518,6 +2706,36 @@ test('MA-VOL-04: OPD shows where patients come from; the page lists sources and 
   expect(screen.getAllByText('Referred by a doctor').length).toBeGreaterThan(0);
 });
 
+test('MA-BE-07: every call goes to the versioned API (/v1)', async () => {
+  await signedInHome();
+  await screen.findByText('Hospital services');
+  expect(srv.calls.length).toBeGreaterThan(3);
+  expect(srv.calls.filter((c) => c.apiVersion !== '1').map((c) => c.path)).toEqual([]);
+});
+
+test('Patient feedback: Home opens the scores, by department and doctor, with comments', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Patient feedback: /));
+  expect(await screen.findByLabelText('Feedback received: 4')).toBeTruthy();
+  expect(lastQuery('/management/insights/feedback')).toEqual({ compare: 'previous', period: 'month', offset: '0' });
+  expect(screen.getByText('3.8 / 5')).toBeTruthy();
+  expect(screen.getByText('40%')).toBeTruthy(); // response rate: 4 of 10 closed visits
+  expect(screen.getByText('of 10 visits closed')).toBeTruthy();
+  expect(screen.getByText('General Surgery')).toBeTruthy();
+  expect(screen.getByText('−100')).toBeTruthy();
+  expect(screen.getByText('Dr. Meera Iyer')).toBeTruthy();
+  expect(screen.getByText('Kind nurses, short wait.')).toBeTruthy();
+  // Aspects nobody rated are left out.
+  expect(screen.queryByText('Nurses and staff')).toBeNull();
+});
+
+test('MA-REV-03: rankings show each one’s share of the total', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Leaderboard/));
+  await screen.findByText('Department rankings');
+  expect(await screen.findByText('100% of total')).toBeTruthy();
+});
+
 test('MA-SH-01: share as PDF: recorded first, then the PDF with period, branch and as-of time; the file is deleted', async () => {
   mockPdf.printed = [];
   mockPdf.shared = [];
@@ -2599,7 +2817,7 @@ test('MA-HOME-03: arrange Home shows the tiles; drag a section and a tile, hide 
   expect(await screen.findByLabelText('Hospital services section, 5 of 5')).toBeTruthy();
   expect(screen.getByLabelText('Targets vs actual tile, 1 of 1 in Targets this month')).toBeTruthy();
   expect(screen.getByLabelText('Billed revenue tile, 1 of 3 in Revenue today')).toBeTruthy();
-  expect(screen.getByLabelText('Pharmacy tile, 3 of 3 in Hospital services')).toBeTruthy();
+  expect(screen.getByLabelText('Pharmacy tile, 3 of 4 in Hospital services')).toBeTruthy();
 
   // Hide a section and a tile with the eye.
   await fireEvent.press(screen.getByLabelText('Show Beds'));
@@ -2631,9 +2849,9 @@ test('MA-HOME-03: arrange Home shows the tiles; drag a section and a tile, hide 
   });
   expect(screen.getByLabelText('Patients section, 3 of 5')).toBeTruthy();
   await act(async () => {
-    fireEvent(screen.getByLabelText('Pharmacy tile, 3 of 3 in Hospital services'), 'accessibilityAction', { nativeEvent: { actionName: 'moveDown' } });
+    fireEvent(screen.getByLabelText('Patient feedback tile, 4 of 4 in Hospital services'), 'accessibilityAction', { nativeEvent: { actionName: 'moveDown' } });
   });
-  expect(screen.getByLabelText('Pharmacy tile, 3 of 3 in Hospital services')).toBeTruthy(); // already last
+  expect(screen.getByLabelText('Patient feedback tile, 4 of 4 in Hospital services')).toBeTruthy(); // already last
 
   expect(savedLayout()).toMatchObject({
     sections: ['services', 'revenue', 'patients', 'targets', 'beds'],
@@ -2703,7 +2921,7 @@ test('DAILY-01: the daily summary opens the day as sent; each figure opens its o
     expect(screen.getByLabelText(label)).toBeTruthy();
   }
   expect(screen.getAllByText('vs day before').length).toBeGreaterThan(0);
-  expect(screen.getByText(/^As sent at \d{1,2}:\d{2} [ap]m, each against the whole of the day before\./)).toBeTruthy();
+  expect(screen.getByText(/^As sent at \d{1,2}:\d{2} [ap]m, each against the day before up to the same time\./)).toBeTruthy();
   // A figure opens for that day (yesterday here).
   await fireEvent.press(screen.getByLabelText(/^OPD visits: 398\. Open$/));
   await waitFor(() => expect(metricCalls('opd').at(-1)!.query).toMatchObject({ from: '2026-12-09', to: '2026-12-09' }));
@@ -2814,12 +3032,13 @@ test('About these figures: versioned definitions and what changed', async () => 
   await signInNewDevice();
   await openSettings();
   await fireEvent.press(screen.getByLabelText('About these figures'));
-  expect(await screen.findByText('Definitions v1 · 13 Dec 2026')).toBeTruthy();
+  expect(await screen.findByText('Definitions v2 · 14 Dec 2026')).toBeTruthy();
   for (const t of ['Gross billed', 'Net revenue (Billed)', 'Collected', 'Outstanding', 'OPD visits', 'Bed occupancy', 'IPD patients and bed-days', 'Average length of stay (ALOS)', 'ARPOB', 'Business day.', 'Financial year.']) {
     expect(screen.getByText(t)).toBeTruthy();
   }
   expect(screen.getByText('What changed')).toBeTruthy();
   expect(screen.getByText(/^• v1 \(13 Dec 2026\): first published definitions/)).toBeTruthy();
+  expect(screen.getByText(/^• v2 \(14 Dec 2026\): department occupancy is the department's share of the beds in service/)).toBeTruthy();
 });
 
 test('notifications: the filter bar scrolls sideways so every filter shows in full', async () => {
@@ -2833,4 +3052,115 @@ test('notifications: the filter bar scrolls sideways so every filter shows in fu
   await fireEvent.press(screen.getByText(/^Summaries · \d+$/));
   expect(screen.getByRole('button', { name: /^Summaries · \d+$/ })).toBeSelected();
   expect(screen.queryByText(/^Bed occupancy/)).toBeNull();
+});
+
+
+// ---------- leaderboard order, AI busy, audit log ----------
+
+/** All text on screen, in render order, each quoted. */
+function textsInOrder() {
+  const out: string[] = [];
+  const walk = (n: unknown) => {
+    if (typeof n === 'string') out.push(JSON.stringify(n));
+    else if (Array.isArray(n)) n.forEach(walk);
+    else if (n && typeof n === 'object' && 'children' in n) walk((n as { children: unknown }).children);
+  };
+  walk(screen.toJSON());
+  return out.join(' ');
+}
+
+test('Leaderboard rankings: the period comes first, then doctors and departments (as in Scorecards)', async () => {
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText(/^Leaderboard/));
+  await screen.findByText('Department rankings');
+  const order = textsInOrder();
+  // The leaderboard (the stack keeps Home underneath, so start at its own tabs).
+  const at = order.lastIndexOf('"Rankings"');
+  const period = order.indexOf('"Compare with"', at);
+  const doctors = order.indexOf('"Doctors"', at);
+  const list = order.indexOf('"Department rankings"', at);
+  expect(at).toBeGreaterThan(-1);
+  expect(period).toBeGreaterThan(at);
+  expect(doctors).toBeGreaterThan(period);
+  expect(list).toBeGreaterThan(doctors);
+  // The same in Scorecards: period, then Departments and Doctors.
+  await fireEvent.press(screen.getByText('Scorecards'));
+  await screen.findByLabelText(/^Cardiology\. /);
+  const sc = textsInOrder();
+  const sat = sc.lastIndexOf('"Scorecards"');
+  expect(sc.indexOf('"Departments"', sat)).toBeGreaterThan(sc.indexOf('"Compare with"', sat));
+});
+
+test('AI Summary: when the AI service is busy it says so, and works on retry', async () => {
+  srv.aiBusy = true;
+  await signedInHome();
+  await fireEvent.press(await screen.findByLabelText('AI Summary'));
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Quarterly' }));
+  expect(await screen.findByText('The AI service is busy right now. Try again in a minute.')).toBeTruthy();
+  expect(screen.queryByText(/server had a problem/)).toBeNull();
+  srv.aiBusy = false;
+  await fireEvent.press(screen.getByText('Retry'));
+  expect(await screen.findByText('A good quarter.')).toBeTruthy();
+  expect(calls('/management/insights/ai-summary').at(-1)!.body).toMatchObject({ period: 'quarter', offset: 0 });
+});
+
+test('Audit log: Level 1 opens it from Settings; who opened, shared or changed what, by day', async () => {
+  await signedInHome();
+  await openSettings();
+  await fireEvent.press(await screen.findByText('Audit log'));
+  expect(await screen.findByRole('header', { name: 'Audit log' })).toBeTruthy();
+  expect(await screen.findByLabelText(/^Asha Rao opened Billed revenue\. Main branch · this month · Android 1\.0\.0\. /)).toBeTruthy();
+  expect(screen.getByLabelText(/^Asha Rao shared Collections as PDF\. City branch · 1 Dec – 10 Dec 2026 · Android 1\.0\.0\. /)).toBeTruthy();
+  expect(screen.getByLabelText(/^Ravi Kumar changed their settings\. /)).toBeTruthy();
+  expect(screen.getByLabelText(/^Ravi Kumar opened Compare branches\. that week · vs last year · Android/)).toBeTruthy();
+  expect(screen.getByText('Thu 10 Dec')).toBeTruthy();
+  expect(screen.getByText('Wed 9 Dec')).toBeTruthy();
+  expect(calls('/management/audit')[0].query).toEqual({ kind: 'all', limit: '50' });
+  // Only what was shared.
+  await fireEvent.press(screen.getByRole('tab', { name: 'Shared' }));
+  await waitFor(() => expect(calls('/management/audit').at(-1)!.query).toMatchObject({ kind: 'shares' }));
+  await waitFor(() => expect(screen.queryByLabelText(/^Ravi Kumar changed/)).toBeNull());
+  expect(screen.getByLabelText(/^Asha Rao shared Collections/)).toBeTruthy();
+  // One person.
+  await fireEvent.press(screen.getByRole('tab', { name: 'All' }));
+  await fireEvent.press(await screen.findByLabelText('Person: Everyone. Change'));
+  await fireEvent.press(await screen.findByText('Ravi Kumar'));
+  await waitFor(() => expect(calls('/management/audit').at(-1)!.query).toMatchObject({ kind: 'all', userId: 'u2' }));
+  await waitFor(() => expect(screen.queryByLabelText(/^Asha Rao/)).toBeNull());
+  expect(screen.getByLabelText(/^Ravi Kumar changed their settings/)).toBeTruthy();
+});
+
+test('Audit log: older entries load on request', async () => {
+  srv.auditPage = 2;
+  await signedInHome();
+  await openSettings();
+  await fireEvent.press(await screen.findByText('Audit log'));
+  await screen.findByLabelText(/^Asha Rao shared Collections/);
+  expect(screen.queryByLabelText(/^Ravi Kumar changed/)).toBeNull();
+  await fireEvent.press(screen.getByText('Show older entries'));
+  expect(await screen.findByLabelText(/^Ravi Kumar changed their settings/)).toBeTruthy();
+  expect(calls('/management/audit').at(-1)!.query).toMatchObject({ before: '2026-12-10T05:10:00.000Z' });
+  expect(screen.getByLabelText(/^Ravi Kumar opened Compare branches/)).toBeTruthy();
+  expect(screen.getByText('That is everything recorded.')).toBeTruthy();
+  expect(screen.queryByText('Show older entries')).toBeNull();
+  // Nothing repeated.
+  expect(screen.getAllByLabelText(/^Asha Rao opened Billed revenue/)).toHaveLength(1);
+});
+
+test('Audit log: not offered to Management Level 4', async () => {
+  await signedInHome('newmd');
+  await openSettings();
+  expect(screen.queryByText('Audit log')).toBeNull();
+  expect(calls('/management/audit')).toHaveLength(0);
+});
+
+test('MA-HOME-02: the app uses the hospital timezone the API sends, not a fixed +05:30', async () => {
+  // A hospital zone whose time of day differs from India's right now.
+  const india = greetingFor(new Date(), 'Asia/Kolkata');
+  const zone = ['America/New_York', 'Asia/Tokyo', 'Pacific/Honolulu', 'Europe/London'].find((z) => greetingFor(new Date(), z) !== india)!;
+  srv.timeZone = zone;
+  await signedInHome();
+  await waitFor(() => expect(screen.getByText(greetingFor(new Date(), zone))).toBeTruthy());
+  expect(screen.queryByText(india)).toBeNull();
+  expect(calls('/management/branches').length).toBeGreaterThan(0);
 });

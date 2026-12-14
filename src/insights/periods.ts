@@ -162,9 +162,9 @@ export function todayIn(timeZone: string, now = new Date()): string {
     const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
     if (/^\d{4}-\d{2}-\d{2}$/.test(parts)) return parts;
   } catch {
-    // fall through
+    // an unknown zone: the phone's own date
   }
-  return new Date(now.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
 /** "21:30" -> "9:30 pm". */

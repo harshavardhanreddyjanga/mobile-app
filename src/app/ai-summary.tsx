@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { ApiError } from '@/api/client';
 import type { ManagementOverviewSummary, PeriodType } from '@/backend/types';
 import { AppHeader, Card, Loading, Notice, TabBar } from '@/components/insights/ui';
 import { useInsights } from '@/insights/InsightsProvider';
@@ -17,6 +18,12 @@ const PERIODS: { key: PeriodType; label: string }[] = [
   { key: 'quarter', label: 'Quarterly' },
   { key: 'year', label: 'Yearly' },
 ];
+
+/** The AI service limits requests a minute: say so, rather than "the server had a problem". */
+function aiErrorText(error: unknown): string {
+  if (error instanceof ApiError && error.code === 'AI_BUSY') return 'The AI service is busy right now. Try again in a minute.';
+  return error instanceof Error ? error.message : 'Could not create the AI summary.';
+}
 
 export default function AiSummaryScreen() {
   const { backend } = useSession();
@@ -35,7 +42,7 @@ export default function AiSummaryScreen() {
     let active = true;
     backend.getManagementOverviewSummary({ period, offset, branchId }).then(
       (data) => active && setResult({ key: requestKey, data }),
-      (error: unknown) => active && setResult({ key: requestKey, error: error instanceof Error ? error.message : 'Could not create the AI summary.' }),
+      (error: unknown) => active && setResult({ key: requestKey, error: aiErrorText(error) }),
     );
     return () => {
       active = false;

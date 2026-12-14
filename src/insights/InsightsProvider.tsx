@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { ApiError } from '@/api/client';
 import type { AppAlert, BranchAccess, FigureKey, FilterOptions, UserPreferences } from '@/backend/types';
 import { useSession } from '@/session/SessionProvider';
+import { setHospitalTimeZone } from '@/insights/hospitalTime';
 
 /**
  * What every management screen shares: the branch being viewed, the user's
@@ -72,7 +73,11 @@ export function InsightsProvider({ children }: { children: ReactNode }) {
       const [b, p] = await Promise.allSettled([backend.getBranchAccess(), backend.capabilities.alerts ? backend.getPreferences() : Promise.reject(null)]);
       if (!active) return;
       const access = b.status === 'fulfilled' ? b.value : null;
-      if (access) setBranches(access);
+      if (access) {
+        // The hospital's own timezone decides "today" everywhere in the app (MA-HOME-02).
+        setHospitalTimeZone(access.timeZone);
+        setBranches(access);
+      }
       if (p.status === 'fulfilled') {
         setPrefs(p.value);
         // Open on the user's default branch (MA-SET-01) unless they already picked one.

@@ -26,8 +26,10 @@ const ROLE_LABELS: Record<string, string> = {
   ACCOUNTANT: 'Accountant',
   LAB_TECHNICIAN: 'Lab technician',
   PATHOLOGIST: 'Pathologist',
-  MANAGEMENT_LEVEL_1: 'Management · hospital-wide',
-  MANAGEMENT_LEVEL_2: 'Management · department',
+  MANAGEMENT_LEVEL_1: 'Management · Chairman / owner',
+  MANAGEMENT_LEVEL_2: 'Management · Medical Director',
+  MANAGEMENT_LEVEL_3: 'Management · CEO / CFO',
+  MANAGEMENT_LEVEL_4: 'Management · Head of Department',
 };
 
 export function medvelRoleLabel(role: string): string {

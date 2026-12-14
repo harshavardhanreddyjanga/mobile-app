@@ -64,7 +64,9 @@ export default function SettingsScreen() {
   const { biometric } = useSecurity();
   const { branches, prefs, prefsError, updatePrefs, canSee } = useInsights();
   const [sheet, setSheet] = useState<Sheet>(null);
-  const money = canSee('billed') || canSee('collected') || canSee('outstanding');
+  // Money alerts (discounts, refunds, large bills, dues, collections) need finance access:
+  // Levels 1 and 3. Levels 2 and 4 see billed revenue but not collections or dues.
+  const money = canSee('collected') || canSee('outstanding');
 
   const branchList = branches?.branches ?? [];
   const defaultBranch = prefs?.defaultBranchId ? (branchList.find((b) => b.id === prefs.defaultBranchId)?.name ?? 'A branch you no longer see') : branchList.length === 1 && !branches?.canViewAll ? branchList[0].name : 'All branches';
@@ -100,6 +102,7 @@ export default function SettingsScreen() {
     screenshots: m('block screenshots', 'screen capture recording privacy security'),
     unlock: m('unlock with fingerprint face biometric', 'pin security privacy'),
     devices: backend.capabilities.deviceList && m('signed-in devices', 'phones sessions sign out security'),
+    audit: !!user && backend.canViewAudit(user) && m('audit log', 'who opened viewed shared changed history activity security'),
     about: m('about these figures', 'how each figure is worked out help'),
     version: m('app version', 'about update'),
     signOut: m('sign out', 'log out logout'),
@@ -276,6 +279,15 @@ export default function SettingsScreen() {
                 {user && backend.capabilities.adminDeviceManagement && backend.canManageOtherUsersDevices(user) ? (
                   <Item icon="people-outline" tint={colors.label} bg={colors.subtle} title="Manage another user's devices" value="" onPress={() => router.push('/manage-users')} />
                 ) : null}
+              </Group>
+            </>
+          ) : null}
+
+          {show.audit ? (
+            <>
+              <Label>AUDIT</Label>
+              <Group>
+                <Item icon="document-text-outline" tint={colors.label} bg={colors.subtle} title="Audit log" sub="Who opened, shared or changed what" value="" onPress={() => router.push('/audit-log')} />
               </Group>
             </>
           ) : null}

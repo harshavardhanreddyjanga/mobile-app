@@ -49,14 +49,16 @@ describe('daily summary snapshot (DAILY-01)', () => {
 
 describe('definitions (§5)', () => {
   test('versioned, and every listed figure is defined', () => {
-    assert.equal(DEFINITIONS.version, 1);
-    assert.match(DEFINITIONS.changes[0], /^v1 /);
+    assert.equal(DEFINITIONS.version, 2);
+    assert.match(DEFINITIONS.changes[0], /^v2 /);
+    assert.match(DEFINITIONS.changes.at(-1)!, /^v1 /);
     const names = DEFINITIONS.items.map(([b]) => b).join(' | ');
     for (const n of ['Business day', 'Financial year', 'Gross billed', 'Net revenue', 'Collected', 'Outstanding', 'OPD visits', 'Bed occupancy', 'bed-days', 'ALOS', 'ARPOB']) assert.ok(names.includes(n), n);
     const text = Object.fromEntries(DEFINITIONS.items);
     assert.match(text['Outstanding'], /patient, insurance \/ TPA and corporate/);
     assert.match(text['OPD visits'], /first visit to that department/);
     assert.match(text['Bed occupancy'], /Blocked beds/);
+    assert.match(text['Bed occupancy'], /department's occupancy is its share of the beds in service/);
     assert.match(text['Average length of stay (ALOS)'], /one decimal place/);
     assert.match(text['ARPOB'], /per ward and for the hospital overall/);
   });

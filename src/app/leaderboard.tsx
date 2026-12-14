@@ -8,10 +8,10 @@ import { CalendarRange } from '@/components/insights/CalendarRange';
 import { CompareSwitch } from '@/components/insights/reportUi';
 import { Scorecard } from '@/components/insights/Scorecard';
 import { AppHeader, BottomSheet, Card, ChangeChip, Loading, Notice, TabBar } from '@/components/insights/ui';
-import { HOSPITAL_TIME_ZONE } from '@/config';
-import { formatInr } from '@/lib/format';
+import { formatInr, shareOfTotal } from '@/lib/format';
 import { useInsights } from '@/insights/InsightsProvider';
 import { periodLabel, periodWords, todayIn } from '@/insights/periods';
+import { hospitalTimeZone } from '@/insights/hospitalTime';
 import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { useWide, wideBody } from '@/insights/useWide';
 import { useSession } from '@/session/SessionProvider';
@@ -50,7 +50,7 @@ export default function LeaderboardScreen() {
   const [custom, setCustom] = useState<{ from: string; to: string } | null>(null);
   const [compare, setCompare] = useState<'previous' | 'last_year'>('previous');
   const [dateSheet, setDateSheet] = useState(false);
-  const deviceToday = useMemo(() => todayIn(HOSPITAL_TIME_ZONE), []);
+  const deviceToday = useMemo(() => todayIn(hospitalTimeZone()), []);
   const [reload, setReload] = useState(0);
   const sequence = useRef(0);
 
@@ -96,6 +96,8 @@ export default function LeaderboardScreen() {
   }, [backend, branchId, department?.id, effectiveGroupMode, rankingsOn, offset, period, custom, compare, reload, requestKey]);
 
   const groups = [...(figure?.groups ?? [])].sort((a, b) => (b.value ?? -Infinity) - (a.value ?? -Infinity));
+  // MA-REV-03: each row's share of the whole (of the department, when showing its doctors).
+  const total = figure?.total ?? null;
   // Reloading the same rankings (the 15-minute refresh) keeps them on screen and updates them in place.
   const busy = rankingsOn && doneKey !== requestKey && (doneKey == null || doneKey.slice(0, doneKey.lastIndexOf(':')) !== viewKey);
   const words = periodWords(period, offset);
@@ -156,9 +158,10 @@ export default function LeaderboardScreen() {
             <Text style={s.compareLabel}>Compare with</Text>
             <CompareSwitch value={compare} onChange={setCompare} />
           </View>
+          {/* The period first, then what is ranked in it: the same order for Rankings and Scorecards. */}
+          {view === 'scorecards' || hasRevenueAccess ? <PeriodNav periodName={periodName} canGoBack={canGoBack} offset={custom ? 0 : offset} onBack={() => setOffset((n) => n - 1)} onNext={() => setOffset((n) => Math.min(0, n + 1))} /> : null}
           {view === 'scorecards' ? (
             <>
-              <PeriodNav periodName={periodName} canGoBack={canGoBack} offset={custom ? 0 : offset} onBack={() => setOffset((n) => n - 1)} onNext={() => setOffset((n) => Math.min(0, n + 1))} />
               <Scorecard period={period} offset={offset} custom={custom} compare={compare} onRange={setScoreRange} />
             </>
           ) : !hasRevenueAccess ? (
@@ -181,7 +184,6 @@ export default function LeaderboardScreen() {
                 </Pressable>
               ) : null}
 
-              <PeriodNav periodName={periodName} canGoBack={canGoBack} offset={custom ? 0 : offset} onBack={() => setOffset((n) => n - 1)} onNext={() => setOffset((n) => Math.min(0, n + 1))} />
 
               <View style={s.sectionHeading}>
                 <View>
@@ -193,7 +195,7 @@ export default function LeaderboardScreen() {
 
               {busy ? <Loading text="Loading rankings" variant="list" /> : groups.length ? (
                 <Card style={s.rankCard}>
-                  {groups.map((row, index) => <RankingRow key={`${row.key}:${index}`} row={row} rank={index + 1} compareWord={compare === 'last_year' ? 'last year' : 'before'} showDepartment={effectiveGroupMode === 'doctors' && !department} onPress={doctorFinance && effectiveGroupMode === 'departments' && !department && row.key ? () => setDepartment({ id: row.key, name: row.label }) : undefined} />)}
+                  {groups.map((row, index) => <RankingRow key={`${row.key}:${index}`} row={row} rank={index + 1} share={shareOfTotal(row.value, total)} compareWord={compare === 'last_year' ? 'last year' : 'before'} showDepartment={effectiveGroupMode === 'doctors' && !department} onPress={doctorFinance && effectiveGroupMode === 'departments' && !department && row.key ? () => setDepartment({ id: row.key, name: row.label }) : undefined} />)}
                 </Card>
               ) : (
                 <Card><View style={s.empty}><Ionicons name="bar-chart-outline" size={24} color={colors.muted} /><Text style={s.emptyTitle}>{busy ? 'Loading rankings…' : 'No revenue for this period'}</Text><Text style={s.emptyText}>Try another period or branch.</Text></View></Card>
@@ -240,7 +242,8 @@ function ModeButton({ title, icon, selected, onPress }: { title: string; icon: '
   </Pressable>;
 }
 
-function RankingRow({ row, rank, showDepartment, compareWord, onPress }: { row: GroupValue; rank: number; showDepartment: boolean; compareWord: string; onPress?: () => void }) {
+function RankingRow({ row, rank, share, showDepartment, compareWord, onPress }: { row: GroupValue; rank: number; share: string | null; showDepartment: boolean; compareWord: string; onPress?: () => void }) {
+  const spoken = `${rank}. ${row.label || 'Unnamed'}, ${row.value == null ? 'no value' : formatInr(row.value)}${share ? `, ${share} of total` : ''}`;
   const content = <>
     <View style={[s.rankBadge, rank <= 3 && { backgroundColor: `${MEDALS[rank - 1]}22` }]}>
       {rank <= 3 ? <><Text style={[s.rankNumber, { color: MEDALS[rank - 1] }]}>{rank}</Text><Ionicons name="trophy" size={12} color={MEDALS[rank - 1]} /></> : <Text style={s.rankNumber}>{rank}</Text>}
@@ -248,6 +251,7 @@ function RankingRow({ row, rank, showDepartment, compareWord, onPress }: { row: 
     <View style={s.personCopy}>
       <Text style={s.personName} numberOfLines={1}>{row.label || 'Unnamed'}</Text>
       {showDepartment && row.departmentName ? <Text style={s.deptName} numberOfLines={1}>{row.departmentName}</Text> : null}
+      {share ? <Text style={s.share} numberOfLines={1}>{`${share} of total`}</Text> : null}
     </View>
     <View style={s.valueCopy}>
       <View style={{ alignItems: 'flex-end', gap: 2 }}>
@@ -257,7 +261,7 @@ function RankingRow({ row, rank, showDepartment, compareWord, onPress }: { row: 
       {onPress ? <Ionicons name="chevron-forward" size={15} color={colors.muted} /> : null}
     </View>
   </>;
-  return onPress ? <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`${rank}. ${row.label}, ${row.value == null ? 'no value' : formatInr(row.value)}. View doctors`} style={s.rankRow}>{content}</Pressable> : <View style={s.rankRow}>{content}</View>;
+  return onPress ? <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`${spoken}. View doctors`} style={s.rankRow}>{content}</Pressable> : <View style={s.rankRow}>{content}</View>;
 }
 
 const s = StyleSheet.create({
@@ -301,6 +305,7 @@ const s = StyleSheet.create({
   personCopy: { flex: 1, minWidth: 0, gap: 3 },
   personName: { color: colors.text, fontWeight: '700', fontSize: 14 },
   deptName: { color: colors.muted, fontSize: 11.5 },
+  share: { color: colors.muted, fontSize: 11.5, fontWeight: '600', marginTop: 1 },
   valueCopy: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   revenue: { color: colors.brandText, fontSize: 13.5, fontWeight: '800' },
   empty: { minHeight: 120, alignItems: 'center', justifyContent: 'center', gap: 8 },

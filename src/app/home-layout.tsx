@@ -44,6 +44,7 @@ const TILE_ICONS: Record<HomeTileKey, IconName> = {
   theatre: 'medkit-outline',
   diagnostics: 'flask-outline',
   pharmacy: 'bandage-outline',
+  feedback: 'chatbubbles-outline',
 };
 
 const ACTIONS = [

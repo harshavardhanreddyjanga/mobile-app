@@ -6,7 +6,8 @@ import { createMedvelBackend } from '../src/backend/medvel/adapter';
 import { fromPreferencesPatch, toAlertRules, toAppAlert, toBillsBehind, toFigure, toHomeFigures, toPreferences, toTargets, type MedvelMetricResultDto } from '../src/backend/medvel/insights';
 import { mapLoginError, mapRefreshError, mapTotpError, readJwtExpiry, toSessionGrant } from '../src/backend/medvel/mappers';
 import { AuthError, type SessionGrant } from '../src/backend/types';
-import { formatInr, istDateKey, istDayLabel, istTimeLabel } from '../src/lib/format';
+import { dateKeyIn, dayLabelIn, formatInr, greetingFor, timeLabelIn } from '../src/lib/format';
+import { hospitalTimeZone, resetHospitalTimeZone, setHospitalTimeZone } from '../src/insights/hospitalTime';
 import { addDays, changeOf, compareLabel, formatValue, periodLabel, time12, todayIn } from '../src/insights/periods';
 import { groupSecret, loginErrorMessage } from '../src/session/loginErrors';
 import { createTokenManager } from '../src/session/tokenManager';
@@ -141,7 +142,7 @@ describe('Medvel adapter: requests follow the verified API contract', () => {
     });
     assert.equal(f.calls[0].headers.Authorization, undefined);
     assert.equal(g.accessExpiresAt, 1_000 + 900_000);
-    assert.equal(g.user.roleLabel, 'Management · hospital-wide');
+    assert.equal(g.user.roleLabel, 'Management · Chairman / owner');
     assert.equal(g.organization.code, 'sunrise');
     await be.signIn(CREDS, DEVICE, '123456');
     assert.equal(f.calls[1].body?.totpCode, '123456');
@@ -213,6 +214,8 @@ describe('Medvel adapter: requests follow the verified API contract', () => {
     const as = (role: string) => ({ id: 'u', name: 'x', role, roleLabel: role, branchName: null, departmentName: null });
     assert.equal(be.hasAppAccess(as('MANAGEMENT_LEVEL_1')), true);
     assert.equal(be.hasAppAccess(as('MANAGEMENT_LEVEL_2')), true);
+    assert.equal(be.hasAppAccess(as('MANAGEMENT_LEVEL_3')), true);
+    assert.equal(be.hasAppAccess(as('MANAGEMENT_LEVEL_4')), true);
     assert.equal(be.hasAppAccess(as('SUPER_ADMIN')), true);
     for (const r of ['ADMIN', 'DOCTOR', 'NURSE', 'ACCOUNTANT']) assert.equal(be.hasAppAccess(as(r)), false, r);
     assert.equal(be.canManageOtherUsersDevices(as('SUPER_ADMIN')), true);
@@ -584,9 +587,11 @@ function harness(refreshImpl: (rt: string) => Promise<SessionGrant>, extra: Part
 
 describe('figures hidden per role', () => {
   const user = (role: string) => ({ id: 'u', name: 'U', role, roleLabel: role, departmentName: null });
-  test('Medvel default: Level 2 does not see revenue, collections or dues; others see all', () => {
+  test('Medvel default: Levels 2 and 4 see billed revenue but not collections or dues; Levels 1 and 3 see all', () => {
     const be = createMedvelBackend({ http: createApiClient({ baseUrl: 'https://api.test', timeoutMs: 1000 }) });
-    assert.deepEqual(be.hiddenFigures(user('MANAGEMENT_LEVEL_2') as never), ['billed', 'collected', 'outstanding']);
+    assert.deepEqual(be.hiddenFigures(user('MANAGEMENT_LEVEL_2') as never), ['collected', 'outstanding']);
+    assert.deepEqual(be.hiddenFigures(user('MANAGEMENT_LEVEL_4') as never), ['collected', 'outstanding']);
+    assert.deepEqual(be.hiddenFigures(user('MANAGEMENT_LEVEL_3') as never), []);
     assert.deepEqual(be.hiddenFigures(user('MANAGEMENT_LEVEL_1') as never), []);
     assert.deepEqual(be.hiddenFigures(user('SUPER_ADMIN') as never), []);
   });
@@ -733,18 +738,40 @@ describe('sign-in messages and formatting', () => {
   test('authenticator key is grouped for reading', () => {
     assert.equal(groupSecret('JBSWY3DPEHPK3PXPJBSW'), 'JBSW Y3DP EHPK 3PXP JBSW');
   });
-  test('Indian amounts and IST fallbacks', () => {
+  test('Indian amounts; dates and times in the hospital timezone, from local midnight', () => {
     assert.equal(formatInr(1_840_000), '₹18.4 L');
     assert.equal(formatInr(23_600_000), '₹2.36 Cr');
     assert.equal(formatInr(48_500), '₹48,500');
     const lateUtc = new Date('2026-12-09T19:00:00Z'); // 00:30 IST on 10 Dec
-    assert.equal(istDateKey(lateUtc), '2026-12-10');
-    assert.equal(istDayLabel(lateUtc), 'Thu 10 Dec');
-    assert.equal(istTimeLabel(lateUtc), '00:30');
+    assert.equal(dateKeyIn(lateUtc, 'Asia/Kolkata'), '2026-12-10');
+    assert.equal(dayLabelIn(lateUtc, 'Asia/Kolkata'), 'Thu 10 Dec');
+    assert.equal(timeLabelIn(lateUtc, 'Asia/Kolkata'), '00:30');
+    // Not 05:30: the business day starts at midnight. 23:59 IST is still the 9th.
+    assert.equal(dateKeyIn(new Date('2026-12-09T18:29:00Z'), 'Asia/Kolkata'), '2026-12-09');
+    // Another hospital's own zone (Dubai, UTC+4): 00:30 IST is 23:00 on the 9th there.
+    assert.equal(dateKeyIn(lateUtc, 'Asia/Dubai'), '2026-12-09');
+    assert.equal(timeLabelIn(lateUtc, 'Asia/Dubai'), '23:00');
+    assert.equal(greetingFor(new Date('2026-12-10T03:00:00Z'), 'Asia/Kolkata'), 'Good morning'); // 08:30
+    assert.equal(greetingFor(new Date('2026-12-10T03:00:00Z'), 'America/New_York'), 'Good evening'); // 22:00
+  });
+  test('the hospital timezone comes from the server; unknown zones are ignored', () => {
+    resetHospitalTimeZone();
+    assert.equal(hospitalTimeZone(), 'Asia/Kolkata');
+    setHospitalTimeZone('Asia/Dubai');
+    assert.equal(hospitalTimeZone(), 'Asia/Dubai');
+    setHospitalTimeZone('Mars/Olympus');
+    setHospitalTimeZone(null);
+    setHospitalTimeZone('');
+    assert.equal(hospitalTimeZone(), 'Asia/Dubai');
+    resetHospitalTimeZone();
   });
   test('hospital business date follows the configured timezone', () => {
     assert.equal(todayIn('Asia/Kolkata', new Date('2026-12-09T18:29:59Z')), '2026-12-09');
     assert.equal(todayIn('Asia/Kolkata', new Date('2026-12-09T18:30:00Z')), '2026-12-10');
     assert.equal(todayIn('America/New_York', new Date('2026-12-10T04:30:00Z')), '2026-12-09');
+    // An unknown zone falls back to the phone's own date, never a fixed +05:30.
+    const now = new Date('2026-12-10T12:00:00Z');
+    const local = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    assert.equal(todayIn('Not/AZone', now), local);
   });
 });

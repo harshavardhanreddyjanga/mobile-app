@@ -6,7 +6,6 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ApiError } from '@/api/client';
 import type { AgeingReport, BillPart, BillsBehind, BillsQuery, CompareMode, Figure, FigureKey, FigureQuery, FilterOptions, GroupValue, InpatientAdvances, MonthTargets, OpenDue, PeriodType, ReferralsReport, WardsReport } from '@/backend/types';
-import { HOSPITAL_TIME_ZONE } from '@/config';
 import { CalendarRange } from '@/components/insights/CalendarRange';
 import { StackBar, TrendChart } from '@/components/insights/charts';
 import { BackButton, BottomSheet, Loading, BranchPill, BranchSheet, Card, CardLabel, ChangeChip, Initials, Notice, OptionRow, s as ui } from '@/components/insights/ui';
@@ -14,6 +13,7 @@ import { FIGURES, isFigureKey, keyLabel, shiftLabel } from '@/insights/catalogue
 import { useInsights } from '@/insights/InsightsProvider';
 import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { addDays, compareLabel, daysBetween, formatValue, partialNote, periodLabel, periodWords, todayIn } from '@/insights/periods';
+import { hospitalTimeZone } from '@/insights/hospitalTime';
 import { onPace, paceWords } from '@/insights/targetPace';
 import { useSharePdf } from '@/insights/sharePdf';
 import { useWide, wideBody } from '@/insights/useWide';
@@ -91,7 +91,7 @@ export default function FigureScreen() {
   const { backend } = useSession();
   const ins = useInsights();
   const { branchId, canSee } = ins;
-  const deviceToday = useMemo(() => todayIn(HOSPITAL_TIME_ZONE), []);
+  const deviceToday = useMemo(() => todayIn(hospitalTimeZone()), []);
   const start = useMemo(() => startFrom(ins.prefs?.defaultRange, params.date, deviceToday, params.period, { from: params.from, to: params.to, offset: params.offset }), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [period, setPeriod] = useState<PeriodType | null>(start.period);

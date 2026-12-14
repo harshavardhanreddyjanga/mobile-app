@@ -11,6 +11,9 @@
  */
 import type {
   AlertDetails,
+  BranchCompare,
+  BranchCompareCell,
+  BranchCompareKey,
   DailySummary,
   DailySummaryFigure,
   StaffDirectory,
@@ -44,6 +47,7 @@ import type {
   MonthTargets,
   PharmacyReport,
   ReferralsReport,
+  FeedbackReport,
   TargetLine,
   TheatreReport,
 } from '../types';
@@ -189,7 +193,7 @@ export interface MedvelDailySummaryDto {
   summary: Record<string, MedvelSummaryPair> | null;
 }
 
-/** The six figures of the daily summary (DAILY-01). Money figures are null for Level 2 users. */
+/** The six figures of the daily summary (DAILY-01). Money the user's level may not see is null. */
 const DAILY_FIGURES: { key: string; figure: FigureKey; label: string; unit: 'money' | 'count' | 'percent' }[] = [
   { key: 'billedRevenuePaise', figure: 'billed', label: 'Billed', unit: 'money' },
   { key: 'collectionsPaise', figure: 'collected', label: 'Collected', unit: 'money' },
@@ -217,6 +221,36 @@ export function toDailySummary(d: MedvelDailySummaryDto): DailySummary {
     }];
   });
   return { businessDate: d.businessDate, createdAt: d.createdAt, figures };
+}
+
+export interface MedvelBranchCompareDto {
+  from: string; to: string; periodTo: string; compareFrom: string | null; compareTo: string | null;
+  compare: 'previous' | 'last_year'; refreshedAt: string | null; metrics: string[];
+  branches: { branchId: string; branchName: string; values: Record<string, { value: number | null; compareValue: number | null; unavailable: string | null }> }[];
+}
+
+/** Money figures in the branch comparison (paise from the server). */
+const COMPARE_MONEY = new Set(['billed', 'collected', 'outstanding', 'arpob']);
+const isCompareKey = (k: string): k is BranchCompareKey => k === 'collectionRate' || k === 'arpob' || isFigure(k);
+
+export function toBranchCompare(d: MedvelBranchCompareDto): BranchCompare {
+  const metrics = d.metrics.filter(isCompareKey);
+  return {
+    from: d.from, to: d.to, periodTo: d.periodTo, compareFrom: d.compareFrom, compareTo: d.compareTo,
+    compare: d.compare === 'last_year' ? 'last_year' : 'previous',
+    refreshedAt: d.refreshedAt,
+    metrics,
+    branches: d.branches.map((b) => {
+      const values: Partial<Record<BranchCompareKey, BranchCompareCell>> = {};
+      for (const k of metrics) {
+        const c = b.values[k];
+        if (!c) continue;
+        const scale = (v: number | null) => (v == null ? null : COMPARE_MONEY.has(k) ? v / 100 : v);
+        values[k] = { value: scale(c.value), compare: scale(c.compareValue), unavailable: c.unavailable ?? null };
+      }
+      return { branchId: b.branchId, branchName: b.branchName, values };
+    }),
+  };
 }
 
 export function toAlertDetails(d: MedvelAlertDetailsDto): AlertDetails {
@@ -416,8 +450,12 @@ export const toOpenDue = (d: MedvelOpenDueDto): OpenDue => ({
   billAmount: rupees(d.billOutstandingPaise),
 });
 
-export function toBranchAccess(d: { branches?: { id: string; name: string }[]; canViewAll?: boolean }): BranchAccess {
-  return { branches: (d.branches ?? []).map((b) => ({ id: b.id, name: b.name })), canViewAll: d.canViewAll === true };
+export function toBranchAccess(d: { branches?: { id: string; name: string }[]; canViewAll?: boolean; timeZone?: unknown }): BranchAccess {
+  return {
+    branches: (d.branches ?? []).map((b) => ({ id: b.id, name: b.name })),
+    canViewAll: d.canViewAll === true,
+    timeZone: typeof d.timeZone === 'string' && d.timeZone.trim() ? d.timeZone.trim() : null,
+  };
 }
 
 export const toFilterOptions = (d: Partial<FilterOptions>): FilterOptions => ({ departments: d.departments ?? [], doctors: d.doctors ?? [], doctorFinance: d.doctorFinance === true });
@@ -669,11 +707,12 @@ const pair = (p: Pair, isMoney = false) => ({ value: isMoney ? paiseToRupees(p?.
 
 interface MedvelServicesHeaderDto {
   from: string; to: string; compareFrom?: string | null; compareTo?: string | null;
-  upTo?: { time?: string } | null; refreshedAt?: string | null; money?: boolean;
+  upTo?: { time?: string } | null; refreshedAt?: string | null; money?: boolean; finance?: boolean;
 }
 const header = (d: MedvelServicesHeaderDto) => ({
   from: d.from, to: d.to, compareFrom: d.compareFrom ?? null, compareTo: d.compareTo ?? null,
   upTo: d.upTo?.time ?? null, refreshedAt: d.refreshedAt ?? null, money: d.money !== false,
+  finance: d.money !== false && d.finance !== false,
 });
 
 export interface MedvelTheatreDto extends MedvelServicesHeaderDto {
@@ -743,6 +782,35 @@ export const toReferralsReport = (d: MedvelReferralsDto): ReferralsReport => ({
   // The API sends each share as a percent (60.2); the app works in fractions (0.602).
   sources: (d.sources ?? []).map((s) => { const pct = num(s.share); return { key: s.key, label: s.label, value: s.value, compare: num(s.compareValue), share: pct == null ? null : pct / 100 }; }),
   referringDoctors: d.referringDoctors ?? [],
+});
+
+interface MedvelFeedbackSummaryDto { responses?: number; average?: number | null; satisfiedPercent?: number | null; nps?: number | null }
+export interface MedvelFeedbackDto extends MedvelServicesHeaderDto {
+  responses: Pair; closedVisits?: number; responseRatePercent?: number | null;
+  averageRating: Pair; satisfiedPercent: Pair;
+  nps: Pair & { answered?: number; promoters?: number; passives?: number; detractors?: number };
+  ratings?: { stars: number; count: number; share: number | null }[];
+  aspects?: { key: string; label: string; average: number | null; responses: number }[];
+  visitTypes?: (MedvelFeedbackSummaryDto & { key: 'OPD' | 'IPD'; label: string })[];
+  departments?: (MedvelFeedbackSummaryDto & { id: string | null; name: string })[];
+  doctors?: (MedvelFeedbackSummaryDto & { id: string; name: string; department?: string | null })[];
+  comments?: { givenAt: string; rating: number; visitType: 'OPD' | 'IPD'; department?: string | null; comment: string }[];
+}
+const feedbackSummary = (s: MedvelFeedbackSummaryDto) => ({ responses: num(s.responses) ?? 0, average: num(s.average), satisfiedPercent: num(s.satisfiedPercent), nps: num(s.nps) });
+export const toFeedbackReport = (d: MedvelFeedbackDto): FeedbackReport => ({
+  ...header(d),
+  responses: pair(d.responses),
+  closedVisits: num(d.closedVisits) ?? 0,
+  responseRatePercent: num(d.responseRatePercent),
+  averageRating: pair(d.averageRating),
+  satisfiedPercent: pair(d.satisfiedPercent),
+  nps: { ...pair(d.nps), answered: num(d.nps?.answered) ?? 0, promoters: num(d.nps?.promoters) ?? 0, passives: num(d.nps?.passives) ?? 0, detractors: num(d.nps?.detractors) ?? 0 },
+  ratings: d.ratings ?? [],
+  aspects: d.aspects ?? [],
+  visitTypes: (d.visitTypes ?? []).map((v) => ({ key: v.key, label: v.label, ...feedbackSummary(v) })),
+  departments: (d.departments ?? []).map((v) => ({ id: v.id ?? null, name: v.name, ...feedbackSummary(v) })),
+  doctors: (d.doctors ?? []).map((v) => ({ id: v.id, name: v.name, department: v.department ?? null, ...feedbackSummary(v) })),
+  comments: (d.comments ?? []).map((c) => ({ givenAt: c.givenAt, rating: c.rating, visitType: c.visitType, department: c.department ?? null, comment: c.comment })),
 });
 
 interface MedvelAgeingRowDto { totalPaise: number; bills: number; buckets: { key: string; label: string; amountPaise: number; bills: number }[] }

@@ -21,6 +21,7 @@ import { useInsights } from '@/insights/InsightsProvider';
 import { usePeriodicRefresh } from '@/insights/usePeriodicRefresh';
 import { changeOf, dayLabel, formatValue, weekdayName } from '@/insights/periods';
 import { formatInr, greetingFor } from '@/lib/format';
+import { hospitalTimeZone } from '@/insights/hospitalTime';
 import { useSession } from '@/session/SessionProvider';
 import { colors, palette } from '@/theme';
 
@@ -36,8 +37,10 @@ type Shown = { data: SavedHome; source: 'live' | 'cache'; savedAt: number };
 type Problem = { kind: 'denied' } | { kind: 'error'; message: string; transient: boolean };
 
 export default function HomeScreen() {
-  const { backend, cacheOwner, status } = useSession();
+  const { backend, cacheOwner, status, user } = useSession();
   const ins = useInsights();
+  // Compare branches: Management Level 1 with two or more branches (MA-BR-02).
+  const canCompare = !!user && backend.canCompareBranches(user) && (ins.branches?.branches.length ?? 0) >= 2;
   const { branchId, hidden, canSee, refreshAlerts, seedAlerts } = ins;
   const [shown, setShown] = useState<Shown | null>(null);
   const [problem, setProblem] = useState<Problem | null>(null);
@@ -166,7 +169,7 @@ export default function HomeScreen() {
             </View>
           </View>
           <View>
-            <Text style={st.sub}>{greetingFor(new Date())}</Text>
+            <Text style={st.sub}>{greetingFor(new Date(), hospitalTimeZone())}</Text>
             <Text style={st.h1}>Today{today ? `, ${dayLabel(today)}` : ''}</Text>
             <Text style={st.sub}>
               {offline && shown
@@ -238,7 +241,7 @@ export default function HomeScreen() {
                   ) : null;
                 }
                 if (sec === 'targets') {
-                  // Revenue against target is money: not for users without it (Level 2).
+                  // Revenue against target is money: not for users without revenue access.
                   return keys.includes('targets') && canSee('billed') ? (
                     <View key={sec} style={st.section}>
                       <SectionHeader title="Targets this month" note="Tap for every target" />
@@ -266,10 +269,12 @@ export default function HomeScreen() {
                 ) : null;
               })}
               <View style={st.homeActions}>
-                <Pressable onPress={() => router.push('/branch-comparison')} accessibilityRole="button" accessibilityLabel="Compare branches" style={st.actionButton}>
-                  <Ionicons name="git-compare-outline" size={15} color={colors.brandText} />
-                  <Text style={st.actionText}>Compare branches</Text>
-                </Pressable>
+                {canCompare ? (
+                  <Pressable onPress={() => router.push('/branch-comparison')} accessibilityRole="button" accessibilityLabel="Compare branches" style={st.actionButton}>
+                    <Ionicons name="git-compare-outline" size={15} color={colors.brandText} />
+                    <Text style={st.actionText}>Compare branches</Text>
+                  </Pressable>
+                ) : null}
                 <Pressable onPress={() => router.push('/home-layout')} accessibilityRole="button" accessibilityLabel="Arrange Home" style={st.actionButton}>
                   <Ionicons name="options-outline" size={15} color={colors.brandText} />
                   <Text style={st.actionText}>Arrange Home</Text>
@@ -459,11 +464,12 @@ function SmallTile({ k, t }: { k: FigureKey; t: HomeTile }) {
   );
 }
 
-type ServiceKey = 'theatre' | 'diagnostics' | 'pharmacy';
+type ServiceKey = 'theatre' | 'diagnostics' | 'pharmacy' | 'feedback';
 const SERVICES: Record<ServiceKey, { label: string; sub: string; icon: IconName; tint: string; bg: string }> = {
   theatre: { label: 'Operation theatre', sub: 'Surgeries, cancellations, theatre use', icon: 'medkit-outline', tint: '#be123c', bg: '#ffe4e6' },
   diagnostics: { label: 'Lab & radiology', sub: 'Tests, turnaround time, pending reports', icon: 'flask-outline', tint: '#1d4ed8', bg: '#dbeafe' },
   pharmacy: { label: 'Pharmacy', sub: 'Sales, margin, stock, expiry', icon: 'bandage-outline', tint: '#7c3aed', bg: '#ede9fe' },
+  feedback: { label: 'Patient feedback', sub: 'Ratings, would-recommend score, comments', icon: 'chatbubbles-outline', tint: '#b45309', bg: '#fef3c7' },
 };
 
 function ServiceTile({ k }: { k: ServiceKey }) {
